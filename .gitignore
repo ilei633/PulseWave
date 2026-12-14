@@ -1,0 +1,17 @@
+build/
+out/
+.vs/
+CMakeUserPresets.json
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.ilk
+*.exp
+Thumbs.db
+.DS_Store
