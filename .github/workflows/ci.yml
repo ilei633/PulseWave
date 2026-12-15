@@ -1,4 +1,4 @@
-name: Build and Test (Windows)
+name: Build and Test (Windows / Linux / macOS)
 
 on:
   push:
@@ -9,22 +9,54 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Configure CMake
         run: cmake -S . -B build -DPULSE_STATIC_RUNTIME=ON
-
       - name: Build Release
         run: cmake --build build --config Release
-
       - name: Run Unit Tests
         run: ctest --test-dir build -C Release --output-on-failure
-
-      - name: Upload PulseWave.exe Artifact
+      - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PulseWave-win64
           path: build/Release/PulseWave.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ pkg-config libsdl2-dev libsdl2-ttf-dev libpulse-dev libgl1-mesa-dev
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build Release
+        run: cmake --build build -j
+      - name: Run Unit Tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Upload Linux Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulseWave-linux-x64
+          path: build/PulseWave
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Dependencies
+        run: brew install cmake sdl2 sdl2_ttf
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build Release
+        run: cmake --build build -j
+      - name: Run Unit Tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulseWave-macos
+          path: build/PulseWave

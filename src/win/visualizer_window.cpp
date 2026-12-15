@@ -4,68 +4,65 @@
 
 #include <dwmapi.h>
 #include <mmsystem.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace pulse::win {
 
 using Microsoft::WRL::ComPtr;
+using pulse::core::ControlId;
+using pulse::core::LayoutMode;
+using pulse::core::UiRect;
 
 namespace {
 
-constexpr wchar_t kWindowClassName[] = L"PulseWaveVisualizerClass";
+constexpr wchar_t kWindowClassName[] = L"PulseWaveStudioClass";
 constexpr UINT_PTR kTimerIdRender = 1;
 constexpr UINT kWmTrayIcon = WM_APP + 101;
 
 constexpr int kMenuShowHide = 1001;
 constexpr int kMenuAlwaysOnTop = 1002;
-constexpr int kMenuCompact = 1003;
+constexpr int kMenuDock = 1003;
 constexpr int kMenuNextMode = 1004;
 constexpr int kMenuNextTheme = 1005;
 constexpr int kMenuExit = 1006;
 
-constexpr float kNormalWidthDip = 580.0f;
-constexpr float kNormalHeightDip = 320.0f;
-constexpr float kCompactWidthDip = 430.0f;
-constexpr float kCompactHeightDip = 152.0f;
-
+constexpr float kDockWidthDip = 520.0f;
+constexpr float kDockHeightDip = 68.0f;
+constexpr float kMinStudioWidthDip = 460.0f;
+constexpr float kMinStudioHeightDip = 250.0f;
+constexpr float kMaxStudioWidthDip = 1100.0f;
+constexpr float kMaxStudioHeightDip = 640.0f;
 constexpr float kTwoPi = 6.283185307179586f;
 
-HICON create_waveform_icon() {
+HICON create_studio_icon() {
     constexpr int kSize = 32;
     std::vector<std::uint32_t> pixels(kSize * kSize, 0x00000000);
-
     auto set_px = [&](int x, int y, std::uint32_t argb) {
         if (x >= 0 && x < kSize && y >= 0 && y < kSize) {
             pixels[static_cast<std::size_t>(y) * kSize + x] = argb;
         }
     };
 
-    // Rounded dark background circle
-    for (int y = 0; y < kSize; ++y) {
-        for (int x = 0; x < kSize; ++x) {
-            const float dx = static_cast<float>(x) - 15.5f;
-            const float dy = static_cast<float>(y) - 15.5f;
-            const float dist = std::sqrt(dx * dx + dy * dy);
-            if (dist <= 15.0f) {
-                set_px(x, y, dist > 13.4f ? 0xFFFFCC00 : 0xFF14161E);
-            }
+    for (int y = 2; y < kSize - 2; ++y) {
+        for (int x = 2; x < kSize - 2; ++x) {
+            const bool border = (x == 2 || x == kSize - 3 || y == 2 || y == kSize - 3);
+            set_px(x, y, border ? 0xFF2A2D38 : 0xFF131418);
         }
     }
-
-    // 5 equalizer bars inside
-    constexpr int bar_heights[5] = {8, 16, 20, 14, 9};
-    constexpr int bar_x[5] = {7, 11, 15, 19, 23};
-    for (int b = 0; b < 5; ++b) {
-        const int half_h = bar_heights[b] / 2;
-        for (int dy = -half_h; dy <= half_h; ++dy) {
-            const std::uint32_t col = (b == 2) ? 0xFFFFCC00 : 0xFFFF8C2B;
-            set_px(bar_x[b], 16 + dy, col);
-            set_px(bar_x[b] + 1, 16 + dy, col);
+    constexpr int bars[5] = {8, 16, 20, 14, 10};
+    constexpr int bx[5] = {7, 11, 15, 19, 23};
+    for (int i = 0; i < 5; ++i) {
+        const int top = 24 - bars[i];
+        for (int y = top; y <= 24; ++y) {
+            set_px(bx[i], y, 0xFFFFCC00);
+            set_px(bx[i] + 1, y, 0xFFFFCC00);
         }
     }
 
@@ -90,16 +87,10 @@ HICON create_waveform_icon() {
         if (color_bmp) DeleteObject(color_bmp);
         return nullptr;
     }
-
     std::memcpy(bits, pixels.data(), pixels.size() * sizeof(std::uint32_t));
     HBITMAP mask_bmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
-
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmMask = mask_bmp;
-    ii.hbmColor = color_bmp;
+    ICONINFO ii{TRUE, 0, 0, mask_bmp, color_bmp};
     HICON icon = CreateIconIndirect(&ii);
-
     DeleteObject(color_bmp);
     if (mask_bmp) DeleteObject(mask_bmp);
     return icon;
@@ -115,8 +106,9 @@ const wchar_t* mode_label(VisualizerMode mode) noexcept {
     return L"Спектр";
 }
 
-bool rect_contains(const D2D1_RECT_F& r, float x, float y) noexcept {
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+bool is_mode_control(ControlId id) noexcept {
+    return id == ControlId::ModeSpectrum || id == ControlId::ModeWave ||
+           id == ControlId::ModeOrb || id == ControlId::ModeMirror;
 }
 
 }  // namespace
@@ -168,18 +160,24 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
 
     dwrite_factory_->CreateTextFormat(
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 15.5f, L"ru-ru", &font_title_);
+        DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"ru-ru", &font_title_);
     dwrite_factory_->CreateTextFormat(
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ru-ru", &font_subtitle_);
+        DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"ru-ru", &font_artist_);
     dwrite_factory_->CreateTextFormat(
         L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"ru-ru", &font_small_);
+        DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"ru-ru", &font_caption_);
     dwrite_factory_->CreateTextFormat(
-        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"ru-ru", &font_small_center_);
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"ru-ru", &font_caption_center_);
+    dwrite_factory_->CreateTextFormat(
+        L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"en-us", &font_mono_);
+    dwrite_factory_->CreateTextFormat(
+        L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"en-us", &font_mono_right_);
 
-    auto set_trim = [&](IDWriteTextFormat* fmt, DWRITE_TEXT_ALIGNMENT align) {
+    auto configure_fmt = [&](IDWriteTextFormat* fmt, DWRITE_TEXT_ALIGNMENT align) {
         if (!fmt) return;
         fmt->SetTextAlignment(align);
         fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -190,12 +188,14 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
             fmt->SetTrimming(&trimming, ellipsis.Get());
         }
     };
-    set_trim(font_title_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-    set_trim(font_subtitle_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-    set_trim(font_small_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-    set_trim(font_small_center_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    configure_fmt(font_title_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure_fmt(font_artist_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure_fmt(font_caption_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure_fmt(font_caption_center_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    configure_fmt(font_mono_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure_fmt(font_mono_right_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    app_icon_ = create_waveform_icon();
+    app_icon_ = create_studio_icon();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -208,21 +208,20 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
     wc.lpszClassName = kWindowClassName;
     RegisterClassExW(&wc);
 
-    // Center on primary work area
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const UINT sys_dpi = GetDpiForSystem();
     dpi_ = sys_dpi > 0 ? sys_dpi : 96;
-    const int init_w = dip_to_px(kNormalWidthDip);
-    const int init_h = dip_to_px(kNormalHeightDip);
+    const int init_w = dip_to_px(studio_width_dip_);
+    const int init_h = dip_to_px(studio_height_dip_);
     const int pos_x = work.left + ((work.right - work.left) - init_w) / 2;
     const int pos_y = work.top + ((work.bottom - work.top) - init_h) / 2;
 
     hwnd_ = CreateWindowExW(
-        WS_EX_APPWINDOW | WS_EX_LAYERED,
+        WS_EX_APPWINDOW,
         kWindowClassName,
-        L"PulseWave — Яндекс Музыка & Аудио Визуализатор",
-        WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+        L"PulseWave",
+        WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_THICKFRAME,
         pos_x, pos_y, init_w, init_h,
         nullptr, nullptr, hinstance_, this);
 
@@ -233,22 +232,24 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
     dpi_ = GetDpiForWindow(hwnd_);
     if (dpi_ == 0) dpi_ = 96;
 
-    // Slight crisp translucency for modern glass feel while keeping text razor-sharp
-    SetLayeredWindowAttributes(hwnd_, 0, 246, LWA_ALPHA);
+    // Remove the thick standard frame margin while keeping DWM shadow + resize behavior
+    MARGINS margins{1, 1, 1, 1};
+    DwmExtendFrameIntoClientArea(hwnd_, &margins);
 
-    // Windows 11 DWM rounded corners + dark mode + subtle border
     constexpr DWORD kDwmUseDarkMode = 20;
     constexpr DWORD kDwmWindowCornerPref = 33;
     constexpr DWORD kDwmBorderColor = 34;
     constexpr DWORD kDwmRound = 2;
     const BOOL dark_true = TRUE;
     const DWORD corner_pref = kDwmRound;
-    const COLORREF border_col = RGB(45, 50, 68);
+    const COLORREF border_col = RGB(42, 45, 56);
     DwmSetWindowAttribute(hwnd_, kDwmUseDarkMode, &dark_true, sizeof(dark_true));
     DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPref, &corner_pref, sizeof(corner_pref));
     DwmSetWindowAttribute(hwnd_, kDwmBorderColor, &border_col, sizeof(border_col));
 
-    // Register system tray icon
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
     tray_data_.cbSize = sizeof(NOTIFYICONDATAW);
     tray_data_.hWnd = hwnd_;
     tray_data_.uID = 1;
@@ -258,7 +259,8 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
     wcscpy_s(tray_data_.szTip, L"PulseWave — Аудио Визуализатор");
     tray_added_ = (Shell_NotifyIconW(NIM_ADD, &tray_data_) == TRUE);
 
-    update_layout();
+    cached_devices_ = capture_.output_devices();
+    rebuild_layout();
     ShowWindow(hwnd_, n_cmd_show);
     UpdateWindow(hwnd_);
     SetTimer(hwnd_, kTimerIdRender, 16, nullptr);
@@ -284,7 +286,6 @@ LRESULT CALLBACK VisualizerWindow::wnd_proc_static(HWND hwnd, UINT msg, WPARAM w
     } else {
         self = reinterpret_cast<VisualizerWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-
     if (self) {
         return self->wnd_proc(msg, wp, lp);
     }
@@ -293,6 +294,49 @@ LRESULT CALLBACK VisualizerWindow::wnd_proc_static(HWND hwnd, UINT msg, WPARAM w
 
 LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wp == TRUE) {
+                return 0;
+            }
+            break;
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            if (layout_mode_ == LayoutMode::SlimDock) {
+                const int w = dip_to_px(kDockWidthDip);
+                const int h = dip_to_px(kDockHeightDip);
+                mmi->ptMinTrackSize = {w, h};
+                mmi->ptMaxTrackSize = {dip_to_px(900.0f), h};
+            } else {
+                mmi->ptMinTrackSize = {dip_to_px(kMinStudioWidthDip), dip_to_px(kMinStudioHeightDip)};
+                mmi->ptMaxTrackSize = {dip_to_px(kMaxStudioWidthDip), dip_to_px(kMaxStudioHeightDip)};
+            }
+            return 0;
+        }
+
+        case WM_NCHITTEST: {
+            if (layout_mode_ == LayoutMode::StudioCard && !settings_open_ && !device_menu_open_) {
+                RECT rc{};
+                GetWindowRect(hwnd_, &rc);
+                const int x = GET_X_LPARAM(lp);
+                const int y = GET_Y_LPARAM(lp);
+                const int b = std::max(5, dip_to_px(6.0f));
+                const bool left = x >= rc.left && x < rc.left + b;
+                const bool right = x < rc.right && x >= rc.right - b;
+                const bool top = y >= rc.top && y < rc.top + b;
+                const bool bottom = y < rc.bottom && y >= rc.bottom - b;
+                if (top && left) return HTTOPLEFT;
+                if (top && right) return HTTOPRIGHT;
+                if (bottom && left) return HTBOTTOMLEFT;
+                if (bottom && right) return HTBOTTOMRIGHT;
+                if (left) return HTLEFT;
+                if (right) return HTRIGHT;
+                if (top) return HTTOP;
+                if (bottom) return HTBOTTOM;
+            }
+            return HTCLIENT;
+        }
+
         case WM_TIMER:
             if (wp == kTimerIdRender) {
                 on_tick();
@@ -310,13 +354,21 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
 
-        case WM_SIZE:
-            if (render_target_) {
-                const D2D1_SIZE_U sz{LOWORD(lp), HIWORD(lp)};
-                render_target_->Resize(sz);
+        case WM_SIZE: {
+            const UINT pw = LOWORD(lp);
+            const UINT ph = HIWORD(lp);
+            if (pw > 0 && ph > 0) {
+                if (layout_mode_ == LayoutMode::StudioCard) {
+                    studio_width_dip_ = std::max(kMinStudioWidthDip, px_to_dip(static_cast<int>(pw)));
+                    studio_height_dip_ = std::max(kMinStudioHeightDip, px_to_dip(static_cast<int>(ph)));
+                }
+                if (render_target_) {
+                    render_target_->Resize(D2D1::SizeU(pw, ph));
+                }
+                rebuild_layout();
             }
-            update_layout();
             return 0;
+        }
 
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wp);
@@ -330,16 +382,29 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             if (render_target_) {
                 render_target_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
             }
-            update_layout();
+            rebuild_layout();
             return 0;
         }
 
         case WM_MOUSEMOVE: {
-            const float x = px_to_dip(static_cast<int>(static_cast<short>(LOWORD(lp))));
-            const float y = px_to_dip(static_cast<int>(static_cast<short>(HIWORD(lp))));
-            const ButtonId next_hover = hit_test(x, y);
-            if (next_hover != hovered_btn_) {
-                hovered_btn_ = next_hover;
+            const float x = px_to_dip(GET_X_LPARAM(lp));
+            const float y = px_to_dip(GET_Y_LPARAM(lp));
+
+            if (dragging_seek_) {
+                seek_preview_ratio_ = pulse::core::slider_ratio_from_x(layout_.seek_bar, x);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (dragging_volume_) {
+                const float ratio = pulse::core::slider_ratio_from_x(layout_.volume_bar, x);
+                capture_.set_master_volume(ratio);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            const ControlId next_hover = pulse::core::hit_test_layout(layout_, x, y);
+            if (next_hover != hovered_id_) {
+                hovered_id_ = next_hover;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
@@ -348,51 +413,112 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSELEAVE:
-            if (hovered_btn_ != ButtonId::None || pressed_btn_ != ButtonId::None) {
-                hovered_btn_ = ButtonId::None;
-                pressed_btn_ = ButtonId::None;
+            if (hovered_id_ != ControlId::None && !dragging_seek_ && !dragging_volume_) {
+                hovered_id_ = ControlId::None;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && hovered_btn_ != ButtonId::None) {
+            if (LOWORD(lp) == HTCLIENT && hovered_id_ != ControlId::None) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
             break;
 
         case WM_LBUTTONDOWN: {
-            const float x = px_to_dip(static_cast<int>(static_cast<short>(LOWORD(lp))));
-            const float y = px_to_dip(static_cast<int>(static_cast<short>(HIWORD(lp))));
-            const ButtonId hit = hit_test(x, y);
-            if (hit != ButtonId::None) {
-                pressed_btn_ = hit;
+            const float x = px_to_dip(GET_X_LPARAM(lp));
+            const float y = px_to_dip(GET_Y_LPARAM(lp));
+            const ControlId hit = pulse::core::hit_test_layout(layout_, x, y);
+
+            if (hit == ControlId::SeekBar) {
+                dragging_seek_ = true;
+                seek_preview_ratio_ = pulse::core::slider_ratio_from_x(layout_.seek_bar, x);
                 SetCapture(hwnd_);
                 InvalidateRect(hwnd_, nullptr, FALSE);
-            } else {
-                // Smooth window dragging from anywhere on the glass surface
-                ReleaseCapture();
-                SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                return 0;
             }
+            if (hit == ControlId::VolumeBar) {
+                dragging_volume_ = true;
+                capture_.set_master_volume(pulse::core::slider_ratio_from_x(layout_.volume_bar, x));
+                SetCapture(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (hit != ControlId::None) {
+                pressed_id_ = hit;
+                SetCapture(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (settings_open_ && !layout_.settings_popover.contains(x, y)) {
+                settings_open_ = false;
+                rebuild_layout();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (device_menu_open_ && !layout_.device_popover.contains(x, y)) {
+                device_menu_open_ = false;
+                rebuild_layout();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if ((settings_open_ && layout_.settings_popover.contains(x, y)) ||
+                (device_menu_open_ && layout_.device_popover.contains(x, y))) {
+                return 0;
+            }
+
+            ReleaseCapture();
+            SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             return 0;
         }
 
         case WM_LBUTTONUP: {
-            if (pressed_btn_ != ButtonId::None) {
-                const float x = px_to_dip(static_cast<int>(static_cast<short>(LOWORD(lp))));
-                const float y = px_to_dip(static_cast<int>(static_cast<short>(HIWORD(lp))));
-                const ButtonId hit = hit_test(x, y);
-                const ButtonId target = pressed_btn_;
-                pressed_btn_ = ButtonId::None;
+            const float x = px_to_dip(GET_X_LPARAM(lp));
+            const float y = px_to_dip(GET_Y_LPARAM(lp));
+
+            if (dragging_seek_) {
+                dragging_seek_ = false;
+                ReleaseCapture();
+                const MediaSnapshot snap = smtc_.snapshot();
+                if (snap.duration_seconds > 0) {
+                    const std::int64_t target = pulse::core::seek_seconds_from_x(
+                        layout_.seek_bar, x, snap.duration_seconds);
+                    optimistic_seek_sec_ = target;
+                    optimistic_seek_ms_ = GetTickCount64();
+                    smtc_.seek_to(target);
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (dragging_volume_) {
+                dragging_volume_ = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (pressed_id_ != ControlId::None) {
+                const ControlId hit = pulse::core::hit_test_layout(layout_, x, y);
+                const ControlId target = pressed_id_;
+                pressed_id_ = ControlId::None;
                 ReleaseCapture();
                 if (hit == target) {
-                    handle_button_click(target);
+                    handle_control_click(target, x);
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
             break;
+        }
+
+        case WM_MOUSEWHEEL: {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            const float step = (delta > 0 ? 0.04f : -0.04f);
+            capture_.set_master_volume(capture_.master_volume() + step);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
         }
 
         case WM_RBUTTONUP:
@@ -407,21 +533,29 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 case '4': mode_ = VisualizerMode::MirrorSpectrum; break;
                 case 'T': cycle_theme(); break;
                 case 'P': set_always_on_top(!always_on_top_); break;
+                case 'M': capture_.toggle_mute(); break;
                 case 'C':
-                    compact_mode_ = !compact_mode_;
-                    apply_window_size(compact_mode_);
+                    switch_layout_mode(layout_mode_ == LayoutMode::StudioCard
+                                           ? LayoutMode::SlimDock
+                                           : LayoutMode::StudioCard);
                     break;
                 case VK_SPACE:
-                    smtc_.send_command(SmtcClient::Command::TogglePlayPause);
+                    smtc_.send_command(SmtcClient::CommandType::TogglePlayPause);
                     break;
                 case VK_LEFT:
-                    smtc_.send_command(SmtcClient::Command::PreviousTrack);
+                    smtc_.send_command(SmtcClient::CommandType::PreviousTrack);
                     break;
                 case VK_RIGHT:
-                    smtc_.send_command(SmtcClient::Command::NextTrack);
+                    smtc_.send_command(SmtcClient::CommandType::NextTrack);
                     break;
                 case VK_ESCAPE:
-                    toggle_visibility();
+                    if (settings_open_ || device_menu_open_) {
+                        settings_open_ = false;
+                        device_menu_open_ = false;
+                        rebuild_layout();
+                    } else {
+                        toggle_visibility();
+                    }
                     break;
                 default:
                     return 0;
@@ -441,15 +575,24 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             switch (LOWORD(wp)) {
                 case kMenuShowHide:    toggle_visibility(); break;
                 case kMenuAlwaysOnTop: set_always_on_top(!always_on_top_); break;
-                case kMenuCompact:
-                    compact_mode_ = !compact_mode_;
-                    apply_window_size(compact_mode_);
+                case kMenuDock:
+                    switch_layout_mode(layout_mode_ == LayoutMode::StudioCard
+                                           ? LayoutMode::SlimDock
+                                           : LayoutMode::StudioCard);
                     break;
-                case kMenuNextMode:    cycle_mode(); break;
-                case kMenuNextTheme:   cycle_theme(); break;
-                case kMenuExit:        DestroyWindow(hwnd_); break;
+                case kMenuNextMode:  cycle_mode(); break;
+                case kMenuNextTheme: cycle_theme(); break;
+                case kMenuExit:      DestroyWindow(hwnd_); break;
                 default: break;
             }
+            return 0;
+
+        case WM_CLOSE:
+            if (close_to_tray_) {
+                toggle_visibility();
+                return 0;
+            }
+            DestroyWindow(hwnd_);
             return 0;
 
         case WM_DESTROY:
@@ -471,7 +614,6 @@ HRESULT VisualizerWindow::ensure_device_resources() {
         static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left)),
         static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top)),
     };
-
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
     props.dpiX = static_cast<float>(dpi_);
     props.dpiY = static_cast<float>(dpi_);
@@ -480,7 +622,6 @@ HRESULT VisualizerWindow::ensure_device_resources() {
         props,
         D2D1::HwndRenderTargetProperties(hwnd_, size),
         &render_target_);
-
     if (SUCCEEDED(hr)) {
         render_target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         render_target_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush_);
@@ -497,85 +638,35 @@ void VisualizerWindow::discard_device_resources() {
     uploaded_thumb_rev_ = 0;
 }
 
-void VisualizerWindow::on_tick() {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    const double cur_qpc = static_cast<double>(now.QuadPart);
-    float dt = static_cast<float>((cur_qpc - last_qpc_) / qpc_freq_);
-    last_qpc_ = cur_qpc;
-    dt = std::clamp(dt, 0.004f, 0.05f);
-    last_dt_ = dt;
-    elapsed_time_ += dt;
-
-    analyzer_.set_sample_rate(static_cast<float>(capture_.sample_rate()));
-    while (true) {
-        const std::size_t got = capture_.drain_samples(audio_drain_buf_);
-        if (got == 0) {
-            break;
-        }
-        analyzer_.push_samples(std::span<const float>(audio_drain_buf_.data(), got));
+void VisualizerWindow::rebuild_layout() {
+    RECT rc{};
+    float w = (layout_mode_ == LayoutMode::SlimDock) ? kDockWidthDip : studio_width_dip_;
+    float h = (layout_mode_ == LayoutMode::SlimDock) ? kDockHeightDip : studio_height_dip_;
+    if (hwnd_ && GetClientRect(hwnd_, &rc) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
+        w = px_to_dip(rc.right - rc.left);
+        h = px_to_dip(rc.bottom - rc.top);
     }
-    analyzer_.update(dt);
-
-    // Gentle idle wave when no audio signal is playing
-    for (std::size_t i = 0; i < ambient_bands_.size(); ++i) {
-        const float phase = static_cast<float>(i) * 0.24f - elapsed_time_ * 2.1f;
-        const float wave = 0.055f + 0.045f * std::sin(phase) * std::cos(phase * 0.5f + elapsed_time_ * 0.7f);
-        ambient_bands_[i] = std::max(0.02f, wave);
-    }
-
-    if (!hidden_to_tray_) {
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
+    layout_ = pulse::core::compute_studio_layout(
+        w, h, layout_mode_, settings_open_, device_menu_open_, cached_devices_.size());
 }
 
-void VisualizerWindow::update_layout() {
-    buttons_.clear();
-    const float w = compact_mode_ ? kCompactWidthDip : kNormalWidthDip;
-
-    // Top-right utility buttons: [Mode] [Theme] [Pin] [Mini] [_] [X]
-    const float top_y = compact_mode_ ? 10.0f : 12.0f;
-    const float btn_h = compact_mode_ ? 22.0f : 24.0f;
-    float x = w - 14.0f;
-
-    auto push_right = [&](ButtonId id, float bw) {
-        x -= bw;
-        buttons_.push_back({id, D2D1::RectF(x, top_y, x + bw, top_y + btn_h)});
-        x -= 6.0f;
-    };
-
-    push_right(ButtonId::Close, 24.0f);
-    push_right(ButtonId::Minimize, 24.0f);
-    push_right(ButtonId::CompactToggle, 42.0f);
-    push_right(ButtonId::PinTop, 36.0f);
-    push_right(ButtonId::ThemeSwitch, 28.0f);
-    push_right(ButtonId::ModeSwitch, 62.0f);
-
-    // Media transport buttons
-    const float tr_y = compact_mode_ ? 50.0f : 48.0f;
-    const float tr_h = 28.0f;
-    const float tr_right = w - 16.0f;
-    buttons_.push_back({ButtonId::NextTrack, D2D1::RectF(tr_right - 28.0f, tr_y, tr_right, tr_y + tr_h)});
-    buttons_.push_back({ButtonId::PlayPause, D2D1::RectF(tr_right - 64.0f, tr_y - 2.0f, tr_right - 32.0f, tr_y + tr_h + 2.0f)});
-    buttons_.push_back({ButtonId::PrevTrack, D2D1::RectF(tr_right - 96.0f, tr_y, tr_right - 68.0f, tr_y + tr_h)});
-}
-
-void VisualizerWindow::apply_window_size(bool compact) {
+void VisualizerWindow::switch_layout_mode(LayoutMode next_mode) {
+    layout_mode_ = next_mode;
+    settings_open_ = false;
+    device_menu_open_ = false;
     RECT rc{};
     GetWindowRect(hwnd_, &rc);
-    const int new_w = dip_to_px(compact ? kCompactWidthDip : kNormalWidthDip);
-    const int new_h = dip_to_px(compact ? kCompactHeightDip : kNormalHeightDip);
-    SetWindowPos(hwnd_, nullptr, rc.left, rc.top, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE);
-    update_layout();
+    const float w_dip = (layout_mode_ == LayoutMode::SlimDock) ? kDockWidthDip : studio_width_dip_;
+    const float h_dip = (layout_mode_ == LayoutMode::SlimDock) ? kDockHeightDip : studio_height_dip_;
+    SetWindowPos(hwnd_, nullptr, rc.left, rc.top, dip_to_px(w_dip), dip_to_px(h_dip),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    rebuild_layout();
 }
 
 void VisualizerWindow::set_always_on_top(bool enabled) {
     always_on_top_ = enabled;
-    SetWindowPos(
-        hwnd_,
-        always_on_top_ ? HWND_TOPMOST : HWND_NOTOPMOST,
-        0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(hwnd_, always_on_top_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void VisualizerWindow::toggle_visibility() {
@@ -601,30 +692,74 @@ void VisualizerWindow::cycle_theme() {
     }
 }
 
-VisualizerWindow::ButtonId VisualizerWindow::hit_test(float dip_x, float dip_y) const noexcept {
-    for (const auto& b : buttons_) {
-        if (rect_contains(b.rect, dip_x, dip_y)) {
-            return b.id;
-        }
-    }
-    return ButtonId::None;
-}
-
-void VisualizerWindow::handle_button_click(ButtonId id) {
+void VisualizerWindow::handle_control_click(ControlId id, float) {
     switch (id) {
-        case ButtonId::PrevTrack:     smtc_.send_command(SmtcClient::Command::PreviousTrack); break;
-        case ButtonId::PlayPause:     smtc_.send_command(SmtcClient::Command::TogglePlayPause); break;
-        case ButtonId::NextTrack:     smtc_.send_command(SmtcClient::Command::NextTrack); break;
-        case ButtonId::ModeSwitch:    cycle_mode(); break;
-        case ButtonId::ThemeSwitch:   cycle_theme(); break;
-        case ButtonId::PinTop:        set_always_on_top(!always_on_top_); break;
-        case ButtonId::CompactToggle:
-            compact_mode_ = !compact_mode_;
-            apply_window_size(compact_mode_);
+        case ControlId::PinTop:
+            set_always_on_top(!always_on_top_);
             break;
-        case ButtonId::Minimize:      toggle_visibility(); break;
-        case ButtonId::Close:         DestroyWindow(hwnd_); break;
-        case ButtonId::None:          break;
+        case ControlId::ToggleDock:
+            switch_layout_mode(layout_mode_ == LayoutMode::StudioCard
+                                   ? LayoutMode::SlimDock
+                                   : LayoutMode::StudioCard);
+            break;
+        case ControlId::ToggleSettings:
+            device_menu_open_ = false;
+            settings_open_ = !settings_open_;
+            rebuild_layout();
+            break;
+        case ControlId::DeviceSwitch:
+            settings_open_ = false;
+            cached_devices_ = capture_.output_devices();
+            device_menu_open_ = !device_menu_open_;
+            rebuild_layout();
+            break;
+        case ControlId::Minimize:
+            toggle_visibility();
+            break;
+        case ControlId::Close:
+            if (close_to_tray_) {
+                toggle_visibility();
+            } else {
+                DestroyWindow(hwnd_);
+            }
+            break;
+        case ControlId::PrevTrack:
+            smtc_.send_command(SmtcClient::CommandType::PreviousTrack);
+            break;
+        case ControlId::PlayPause:
+            smtc_.send_command(SmtcClient::CommandType::TogglePlayPause);
+            break;
+        case ControlId::NextTrack:
+            smtc_.send_command(SmtcClient::CommandType::NextTrack);
+            break;
+        case ControlId::ModeSpectrum: mode_ = VisualizerMode::SpectrumBars; break;
+        case ControlId::ModeWave:     mode_ = VisualizerMode::Waveform; break;
+        case ControlId::ModeOrb:      mode_ = VisualizerMode::RadialOrb; break;
+        case ControlId::ModeMirror:   mode_ = VisualizerMode::MirrorSpectrum; break;
+        case ControlId::MuteToggle:
+            capture_.toggle_mute();
+            break;
+        case ControlId::Theme0: theme_index_ = 0; break;
+        case ControlId::Theme1: theme_index_ = 1; break;
+        case ControlId::Theme2: theme_index_ = 2; break;
+        case ControlId::Theme3: theme_index_ = 3; break;
+        case ControlId::Theme4: theme_index_ = 4; break;
+        case ControlId::ToggleCloseToTray:
+            close_to_tray_ = !close_to_tray_;
+            break;
+        default: {
+            const int raw = static_cast<int>(id);
+            const int base = static_cast<int>(ControlId::DeviceItem0);
+            if (raw >= base) {
+                const std::size_t idx = static_cast<std::size_t>(raw - base);
+                if (idx < cached_devices_.size()) {
+                    capture_.select_device(cached_devices_[idx].id);
+                }
+                device_menu_open_ = false;
+                rebuild_layout();
+            }
+            break;
+        }
     }
 }
 
@@ -636,11 +771,11 @@ void VisualizerWindow::show_tray_menu() {
                 hidden_to_tray_ ? L"Показать PulseWave" : L"Свернуть в трей");
     AppendMenuW(menu, MF_STRING | (always_on_top_ ? MF_CHECKED : 0),
                 kMenuAlwaysOnTop, L"Поверх всех окон [P]");
-    AppendMenuW(menu, MF_STRING | (compact_mode_ ? MF_CHECKED : 0),
-                kMenuCompact, L"Компактный режим [C]");
+    AppendMenuW(menu, MF_STRING | (layout_mode_ == LayoutMode::SlimDock ? MF_CHECKED : 0),
+                kMenuDock, L"Компактный режим (Dock) [C]");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuNextMode, L"Сменить режим визуализации [1-4]");
-    AppendMenuW(menu, MF_STRING, kMenuNextTheme, L"Сменить цветовую тему [T]");
+    AppendMenuW(menu, MF_STRING, kMenuNextMode, L"Сменить режим [1-4]");
+    AppendMenuW(menu, MF_STRING, kMenuNextTheme, L"Сменить тему [T]");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"Выход");
 
@@ -649,6 +784,34 @@ void VisualizerWindow::show_tray_menu() {
     SetForegroundWindow(hwnd_);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
+}
+
+void VisualizerWindow::on_tick() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double cur_qpc = static_cast<double>(now.QuadPart);
+    float dt = static_cast<float>((cur_qpc - last_qpc_) / qpc_freq_);
+    last_qpc_ = cur_qpc;
+    dt = std::clamp(dt, 0.004f, 0.05f);
+    last_dt_ = dt;
+    elapsed_time_ += dt;
+
+    analyzer_.set_sample_rate(static_cast<float>(capture_.sample_rate()));
+    while (true) {
+        const std::size_t got = capture_.drain_samples(audio_drain_buf_);
+        if (got == 0) break;
+        analyzer_.push_samples(std::span<const float>(audio_drain_buf_.data(), got));
+    }
+    analyzer_.update(dt);
+
+    for (std::size_t i = 0; i < ambient_bands_.size(); ++i) {
+        const float phase = static_cast<float>(i) * 0.22f - elapsed_time_ * 1.8f;
+        ambient_bands_[i] = std::max(0.025f, 0.045f + 0.03f * std::sin(phase));
+    }
+
+    if (!hidden_to_tray_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void VisualizerWindow::update_cover_bitmap(const MediaSnapshot& snap) {
@@ -661,7 +824,6 @@ void VisualizerWindow::update_cover_bitmap(const MediaSnapshot& snap) {
     if (snap.thumbnail_width == 0 || snap.thumbnail_height == 0 || snap.thumbnail_pbgra.empty()) {
         return;
     }
-
     const D2D1_SIZE_U sz{snap.thumbnail_width, snap.thumbnail_height};
     const D2D1_BITMAP_PROPERTIES props{
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
@@ -674,28 +836,55 @@ void VisualizerWindow::update_cover_bitmap(const MediaSnapshot& snap) {
 
 void VisualizerWindow::update_smooth_theme(float dt, const MediaSnapshot& snap) {
     const auto themes = pulse::core::builtin_themes();
-    if (themes.empty()) {
-        return;
-    }
+    if (themes.empty()) return;
+
     pulse::core::VisualizerTheme target = themes[theme_index_ % themes.size()];
     if (target.adaptive_from_cover && snap.has_dominant_accent) {
         target = pulse::core::build_adaptive_theme(snap.dominant_accent);
     }
 
-    const float t = std::clamp(dt * 7.0f, 0.0f, 1.0f);
+    const float t = std::clamp(dt * 8.0f, 0.0f, 1.0f);
     active_theme_.name = target.name;
     active_theme_.adaptive_from_cover = target.adaptive_from_cover;
     active_theme_.background = pulse::core::lerp_color(active_theme_.background, target.background, t);
     active_theme_.surface = pulse::core::lerp_color(active_theme_.surface, target.surface, t);
+    active_theme_.canvas = pulse::core::lerp_color(active_theme_.canvas, target.canvas, t);
+    active_theme_.control = pulse::core::lerp_color(active_theme_.control, target.control, t);
+    active_theme_.border = pulse::core::lerp_color(active_theme_.border, target.border, t);
     active_theme_.primary = pulse::core::lerp_color(active_theme_.primary, target.primary, t);
     active_theme_.secondary = pulse::core::lerp_color(active_theme_.secondary, target.secondary, t);
     active_theme_.accent = pulse::core::lerp_color(active_theme_.accent, target.accent, t);
     active_theme_.text_primary = pulse::core::lerp_color(active_theme_.text_primary, target.text_primary, t);
+    active_theme_.text_secondary = pulse::core::lerp_color(active_theme_.text_secondary, target.text_secondary, t);
     active_theme_.text_muted = pulse::core::lerp_color(active_theme_.text_muted, target.text_muted, t);
+}
+
+std::int64_t VisualizerWindow::effective_position_seconds(const MediaSnapshot& snap) const noexcept {
+    if (snap.duration_seconds <= 0) {
+        return 0;
+    }
+    if (dragging_seek_) {
+        return static_cast<std::int64_t>(
+            std::llround(static_cast<double>(snap.duration_seconds) * seek_preview_ratio_));
+    }
+    const std::uint64_t now_ms = GetTickCount64();
+    if (optimistic_seek_sec_ >= 0 && (now_ms - optimistic_seek_ms_) < 1200) {
+        return std::clamp(optimistic_seek_sec_, std::int64_t{0}, snap.duration_seconds);
+    }
+    std::int64_t pos = snap.position_seconds;
+    if (snap.is_playing && snap.timeline_captured_ms > 0) {
+        const std::int64_t extra = static_cast<std::int64_t>((now_ms - snap.timeline_captured_ms) / 1000);
+        pos = std::clamp(pos + extra, std::int64_t{0}, snap.duration_seconds);
+    }
+    return pos;
 }
 
 D2D1_COLOR_F VisualizerWindow::to_d2d(pulse::core::ColorRgb c, float alpha) const noexcept {
     return D2D1::ColorF(c.r, c.g, c.b, alpha);
+}
+
+D2D1_RECT_F VisualizerWindow::to_rect(const UiRect& r) const noexcept {
+    return D2D1::RectF(r.x, r.y, r.right(), r.bottom());
 }
 
 float VisualizerWindow::px_to_dip(int px) const noexcept {
@@ -715,321 +904,222 @@ void VisualizerWindow::on_render() {
     update_cover_bitmap(snap);
     update_smooth_theme(last_dt_, snap);
 
-    const float w = compact_mode_ ? kCompactWidthDip : kNormalWidthDip;
-    const float h = compact_mode_ ? kCompactHeightDip : kNormalHeightDip;
-
     render_target_->BeginDraw();
-    draw_background_and_glow(w, h);
-    draw_header(w, h, snap);
-    draw_buttons(snap);
-    draw_visualizer_canvas(w, h);
-    if (!compact_mode_) {
-        draw_footer(w, h, snap);
+    draw_shell(layout_.width, layout_.height);
+
+    if (layout_mode_ == LayoutMode::SlimDock) {
+        draw_slim_dock(snap);
+    } else {
+        draw_top_chrome(snap);
+        draw_player_row(snap);
+        draw_visualizer_canvas();
+        draw_footer_controls();
+        if (settings_open_) {
+            draw_settings_popover();
+        } else if (device_menu_open_) {
+            draw_device_popover();
+        }
     }
+
     const HRESULT hr = render_target_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
         discard_device_resources();
     }
 }
 
-void VisualizerWindow::draw_background_and_glow(float w, float h) {
+void VisualizerWindow::draw_shell(float w, float h) {
     render_target_->Clear(to_d2d(active_theme_.background, 1.0f));
-
-    const float beat = analyzer_.beat_pulse();
-    const float bass = analyzer_.bass_energy();
-
-    // Subtle radial bass aura behind the visualizer
-    std::array<D2D1_GRADIENT_STOP, 2> stops{{
-        {0.0f, to_d2d(active_theme_.primary, 0.16f + 0.18f * beat + 0.08f * bass)},
-        {1.0f, to_d2d(active_theme_.background, 0.0f)},
-    }};
-    ComPtr<ID2D1GradientStopCollection> stop_col;
-    if (SUCCEEDED(render_target_->CreateGradientStopCollection(
-            stops.data(), static_cast<UINT32>(stops.size()), &stop_col))) {
-        ComPtr<ID2D1RadialGradientBrush> radial;
-        const float cx = w * 0.5f;
-        const float cy = compact_mode_ ? h * 0.72f : h * 0.62f;
-        const float rx = w * (0.48f + 0.10f * beat);
-        const float ry = h * (0.46f + 0.12f * beat);
-        if (SUCCEEDED(render_target_->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), rx, ry),
-                stop_col.Get(), &radial))) {
-            render_target_->FillRectangle(D2D1::RectF(0, 0, w, h), radial.Get());
-        }
-    }
-
-    // Subtle glass border
-    brush_->SetColor(to_d2d(active_theme_.primary, 0.18f + 0.25f * beat));
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
     render_target_->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 12.0f, 12.0f),
+        D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 14.0f, 14.0f),
         brush_.Get(), 1.0f);
 }
 
-void VisualizerWindow::draw_header(float w, float h, const MediaSnapshot& snap) {
-    (void)h;
-    const float art_x = 16.0f;
-    const float art_y = 14.0f;
-    const float art_size = compact_mode_ ? 48.0f : 58.0f;
-    const D2D1_RECT_F art_rect = D2D1::RectF(art_x, art_y, art_x + art_size, art_y + art_size);
-    const D2D1_ROUNDED_RECT art_rrect = D2D1::RoundedRect(art_rect, 10.0f, 10.0f);
-
-    const float beat = analyzer_.beat_pulse();
-    brush_->SetColor(to_d2d(active_theme_.surface, 0.95f));
-    render_target_->FillRoundedRectangle(art_rrect, brush_.Get());
-
-    if (cover_bitmap_) {
-        ComPtr<ID2D1RoundedRectangleGeometry> clip_geo;
-        if (SUCCEEDED(d2d_factory_->CreateRoundedRectangleGeometry(art_rrect, &clip_geo))) {
-            ComPtr<ID2D1Layer> layer;
-            if (SUCCEEDED(render_target_->CreateLayer(&layer))) {
-                render_target_->PushLayer(
-                    D2D1::LayerParameters(art_rect, clip_geo.Get()), layer.Get());
-                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rect);
-                render_target_->PopLayer();
-            } else {
-                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rect);
-            }
-        }
-    } else {
-        // Fallback glowing mini equalizer inside cover box
-        for (int i = 0; i < 5; ++i) {
-            const float bh = 10.0f + 16.0f * (0.5f + 0.5f * std::sin(elapsed_time_ * 4.0f + i * 1.1f));
-            const float bx = art_x + 11.0f + i * 7.5f;
-            const float cy = art_y + art_size * 0.5f;
-            brush_->SetColor(to_d2d(i % 2 == 0 ? active_theme_.primary : active_theme_.secondary, 0.88f));
-            render_target_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(bx, cy - bh * 0.5f, bx + 4.0f, cy + bh * 0.5f), 2.0f, 2.0f),
-                brush_.Get());
-        }
-    }
-
-    // Bass-reactive frame around album art
-    brush_->SetColor(to_d2d(active_theme_.primary, 0.35f + 0.60f * beat));
-    render_target_->DrawRoundedRectangle(art_rrect, brush_.Get(), 1.2f + 1.0f * beat);
-
-    // Track title & artist
+void VisualizerWindow::draw_top_chrome(const MediaSnapshot& snap) {
     const auto formatted = pulse::core::format_track_display(
         snap.title, snap.artist, snap.album, snap.app_id);
 
-    const float text_x = art_x + art_size + 14.0f;
-    const float text_right = w - 120.0f;
-
-    // Source badge in normal mode on top left beside cover
-    if (!compact_mode_) {
-        const wchar_t* badge = formatted.is_yandex_source
-            ? L"Яндекс Музыка"
-            : (snap.has_session ? L"Системный плеер" : L"WASAPI Live");
-        const D2D1_RECT_F badge_rect = D2D1::RectF(text_x, 14.0f, text_x + 116.0f, 30.0f);
-        brush_->SetColor(to_d2d(formatted.is_yandex_source ? active_theme_.primary : active_theme_.surface,
-                                formatted.is_yandex_source ? 0.22f : 0.90f));
-        render_target_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 6.0f, 6.0f), brush_.Get());
-        brush_->SetColor(to_d2d(formatted.is_yandex_source ? active_theme_.primary : active_theme_.text_muted, 0.95f));
-        if (font_small_center_) {
-            render_target_->DrawTextW(
-                badge, static_cast<UINT32>(wcslen(badge)),
-                font_small_center_.Get(), badge_rect, brush_.Get());
-        }
+    // Source badge
+    const D2D1_RECT_F src_rc = to_rect(layout_.source_badge);
+    brush_->SetColor(to_d2d(formatted.is_yandex_source ? active_theme_.primary : active_theme_.surface,
+                            formatted.is_yandex_source ? 0.14f : 1.0f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(src_rc, 7.0f, 7.0f), brush_.Get());
+    if (!formatted.is_yandex_source) {
+        brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(src_rc, 7.0f, 7.0f), brush_.Get(), 1.0f);
     }
 
-    const float title_top = compact_mode_ ? 36.0f : 33.0f;
+    brush_->SetColor(to_d2d(formatted.is_yandex_source ? active_theme_.primary
+                                                       : (analyzer_.is_active() ? active_theme_.primary : active_theme_.text_muted),
+                            0.95f));
+    render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(src_rc.left + 11.0f, 0.5f * (src_rc.top + src_rc.bottom)), 3.0f, 3.0f),
+                                brush_.Get());
+
+    const wchar_t* src_lbl = formatted.is_yandex_source
+        ? L"Яндекс Музыка"
+        : (snap.has_session ? L"Медиасессия" : L"WASAPI Live");
+    if (font_caption_) {
+        brush_->SetColor(to_d2d(formatted.is_yandex_source ? active_theme_.primary : active_theme_.text_secondary, 1.0f));
+        render_target_->DrawTextW(
+            src_lbl, static_cast<UINT32>(wcslen(src_lbl)),
+            font_caption_.Get(),
+            D2D1::RectF(src_rc.left + 19.0f, src_rc.top, src_rc.right - 6.0f, src_rc.bottom),
+            brush_.Get());
+    }
+
+    // Audio Output Selector Pill
+    const D2D1_RECT_F dev_rc = to_rect(layout_.device_pill);
+    const bool dev_hot = (hovered_id_ == ControlId::DeviceSwitch || device_menu_open_);
+    brush_->SetColor(to_d2d(dev_hot ? active_theme_.control : active_theme_.surface, 1.0f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(dev_rc, 7.0f, 7.0f), brush_.Get());
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(dev_rc, 7.0f, 7.0f), brush_.Get(), 1.0f);
+    draw_control_icon(ControlId::DeviceSwitch, layout_.device_pill, dev_hot, snap.is_playing);
+
+    const std::wstring dev = capture_.device_name();
+    if (font_caption_ && !dev.empty()) {
+        brush_->SetColor(to_d2d(active_theme_.text_secondary, 1.0f));
+        render_target_->DrawTextW(
+            dev.c_str(), static_cast<UINT32>(dev.size()),
+            font_caption_.Get(),
+            D2D1::RectF(dev_rc.left + 25.0f, dev_rc.top, dev_rc.right - 20.0f, dev_rc.bottom),
+            brush_.Get());
+    }
+
+    // Window controls (Pin, Dock, Settings, Min, Close)
+    for (const auto& box : layout_.hit_boxes) {
+        if (box.id == ControlId::PinTop || box.id == ControlId::ToggleDock ||
+            box.id == ControlId::ToggleSettings || box.id == ControlId::Minimize ||
+            box.id == ControlId::Close) {
+            if (!layout_.settings_popover.empty() && layout_.settings_popover.contains(box.rect.x + 1.0f, box.rect.y + 1.0f)) {
+                continue;
+            }
+            const bool hov = (hovered_id_ == box.id);
+            const bool active_state =
+                (box.id == ControlId::PinTop && always_on_top_) ||
+                (box.id == ControlId::ToggleSettings && settings_open_);
+            if (hov || active_state) {
+                brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+                render_target_->FillRoundedRectangle(D2D1::RoundedRect(to_rect(box.rect), 7.0f, 7.0f), brush_.Get());
+            }
+            draw_control_icon(box.id, box.rect, hov || active_state, snap.is_playing);
+        }
+    }
+}
+
+void VisualizerWindow::draw_player_row(const MediaSnapshot& snap) {
+    const D2D1_RECT_F art_rc = to_rect(layout_.album_art);
+    const D2D1_ROUNDED_RECT art_rr = D2D1::RoundedRect(art_rc, 10.0f, 10.0f);
+
+    brush_->SetColor(to_d2d(active_theme_.surface, 1.0f));
+    render_target_->FillRoundedRectangle(art_rr, brush_.Get());
+
+    if (cover_bitmap_) {
+        ComPtr<ID2D1RoundedRectangleGeometry> clip_geo;
+        if (SUCCEEDED(d2d_factory_->CreateRoundedRectangleGeometry(art_rr, &clip_geo))) {
+            ComPtr<ID2D1Layer> layer;
+            if (SUCCEEDED(render_target_->CreateLayer(&layer))) {
+                render_target_->PushLayer(D2D1::LayerParameters(art_rc, clip_geo.Get()), layer.Get());
+                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rc);
+                render_target_->PopLayer();
+            } else {
+                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rc);
+            }
+        }
+    } else {
+        // Minimal studio vinyl placeholder (no garish neon blobs)
+        const float cx = 0.5f * (art_rc.left + art_rc.right);
+        const float cy = 0.5f * (art_rc.top + art_rc.bottom);
+        brush_->SetColor(to_d2d(active_theme_.canvas, 0.9f));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 19.0f, 19.0f), brush_.Get());
+        brush_->SetColor(to_d2d(active_theme_.primary, 0.90f));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.0f, 6.0f), brush_.Get());
+    }
+
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(art_rr, brush_.Get(), 1.0f);
+
+    const auto formatted = pulse::core::format_track_display(
+        snap.title, snap.artist, snap.album, snap.app_id);
+
     if (font_title_) {
-        brush_->SetColor(to_d2d(active_theme_.text_primary, 0.98f));
-        const D2D1_RECT_F title_rect = D2D1::RectF(text_x, title_top, text_right, title_top + 22.0f);
+        brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
         render_target_->DrawTextW(
             formatted.primary.c_str(), static_cast<UINT32>(formatted.primary.size()),
-            font_title_.Get(), title_rect, brush_.Get());
+            font_title_.Get(), to_rect(layout_.title_rect), brush_.Get());
     }
-
-    if (font_subtitle_) {
-        brush_->SetColor(to_d2d(active_theme_.text_muted, 0.92f));
-        const D2D1_RECT_F sub_rect = D2D1::RectF(text_x, title_top + 21.0f, text_right, title_top + 40.0f);
+    if (font_artist_) {
+        brush_->SetColor(to_d2d(active_theme_.text_secondary, 1.0f));
         render_target_->DrawTextW(
             formatted.secondary.c_str(), static_cast<UINT32>(formatted.secondary.size()),
-            font_subtitle_.Get(), sub_rect, brush_.Get());
+            font_artist_.Get(), to_rect(layout_.artist_rect), brush_.Get());
     }
 
-    // Track progress bar in normal mode
-    if (!compact_mode_ && snap.duration_seconds > 0) {
-        const float prog_y = 84.0f;
-        const float prog_x0 = 16.0f;
-        const float prog_x1 = w - 102.0f;
-        const float frac = std::clamp(
-            static_cast<float>(snap.position_seconds) / static_cast<float>(snap.duration_seconds),
-            0.0f, 1.0f);
+    // Interactive Seekbar + Timestamps
+    const std::int64_t dur = std::max<std::int64_t>(0, snap.duration_seconds);
+    const std::int64_t pos = effective_position_seconds(snap);
+    const float frac = dragging_seek_
+        ? seek_preview_ratio_
+        : (dur > 0 ? std::clamp(static_cast<float>(pos) / static_cast<float>(dur), 0.0f, 1.0f) : 0.0f);
 
-        brush_->SetColor(to_d2d(active_theme_.surface, 0.95f));
+    if (font_mono_) {
+        const std::wstring cur_s = pulse::core::format_duration(pos);
+        brush_->SetColor(to_d2d(active_theme_.text_muted, 1.0f));
+        render_target_->DrawTextW(cur_s.c_str(), static_cast<UINT32>(cur_s.size()),
+                                  font_mono_.Get(), to_rect(layout_.time_cur_rect), brush_.Get());
+    }
+    if (font_mono_right_) {
+        const std::wstring tot_s = dur > 0 ? pulse::core::format_duration(dur) : L"--:--";
+        brush_->SetColor(to_d2d(active_theme_.text_muted, 1.0f));
+        render_target_->DrawTextW(tot_s.c_str(), static_cast<UINT32>(tot_s.size()),
+                                  font_mono_right_.Get(), to_rect(layout_.time_total_rect), brush_.Get());
+    }
+
+    const float sy = layout_.seek_bar.y + layout_.seek_bar.h * 0.5f;
+    const D2D1_RECT_F track_rc = D2D1::RectF(layout_.seek_bar.x, sy - 2.0f, layout_.seek_bar.right(), sy + 2.0f);
+    brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(track_rc, 2.0f, 2.0f), brush_.Get());
+
+    const float fill_x = layout_.seek_bar.x + layout_.seek_bar.w * frac;
+    if (fill_x > layout_.seek_bar.x + 1.0f) {
+        brush_->SetColor(to_d2d(active_theme_.primary, 1.0f));
         render_target_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(prog_x0, prog_y, prog_x1, prog_y + 4.0f), 2.0f, 2.0f),
+            D2D1::RoundedRect(D2D1::RectF(layout_.seek_bar.x, sy - 2.0f, fill_x, sy + 2.0f), 2.0f, 2.0f),
             brush_.Get());
+    }
 
-        const float fill_x = prog_x0 + (prog_x1 - prog_x0) * frac;
-        if (fill_x > prog_x0 + 1.0f) {
-            brush_->SetColor(to_d2d(active_theme_.primary, 0.95f));
-            render_target_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(prog_x0, prog_y, fill_x, prog_y + 4.0f), 2.0f, 2.0f),
-                brush_.Get());
-        }
+    if (dur > 0 && (hovered_id_ == ControlId::SeekBar || dragging_seek_)) {
+        const float r = dragging_seek_ ? 5.5f : 4.5f;
+        brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fill_x, sy), r, r), brush_.Get());
+    }
 
-        const std::wstring time_str =
-            pulse::core::format_duration(snap.position_seconds) + L" / " +
-            pulse::core::format_duration(snap.duration_seconds);
-        if (font_small_) {
-            brush_->SetColor(to_d2d(active_theme_.text_muted, 0.90f));
-            render_target_->DrawTextW(
-                time_str.c_str(), static_cast<UINT32>(time_str.size()),
-                font_small_.Get(), D2D1::RectF(prog_x1 + 8.0f, prog_y - 7.0f, w - 14.0f, prog_y + 11.0f),
-                brush_.Get());
+    // Transport cluster: Prev, Play/Pause, Next
+    for (const auto& box : layout_.hit_boxes) {
+        if (box.id == ControlId::PrevTrack || box.id == ControlId::PlayPause || box.id == ControlId::NextTrack) {
+            const bool hov = (hovered_id_ == box.id);
+            if (box.id == ControlId::PlayPause) {
+                brush_->SetColor(to_d2d(active_theme_.text_primary, hov ? 0.92f : 1.0f));
+                const float r = box.rect.w * 0.5f;
+                render_target_->FillEllipse(
+                    D2D1::Ellipse(D2D1::Point2F(box.rect.x + r, box.rect.y + r), r, r), brush_.Get());
+            } else if (hov) {
+                brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+                render_target_->FillRoundedRectangle(D2D1::RoundedRect(to_rect(box.rect), 7.0f, 7.0f), brush_.Get());
+            }
+            draw_control_icon(box.id, box.rect, hov, snap.is_playing);
         }
     }
 }
 
-void VisualizerWindow::draw_buttons(const MediaSnapshot& snap) {
-    for (const auto& b : buttons_) {
-        const bool hovered = (b.id == hovered_btn_);
-        const bool pressed = (b.id == pressed_btn_);
-        const float bg_alpha = pressed ? 0.95f : (hovered ? 0.85f : 0.55f);
+void VisualizerWindow::draw_visualizer_canvas() {
+    const D2D1_RECT_F rc = to_rect(layout_.visualizer_canvas);
+    brush_->SetColor(to_d2d(active_theme_.canvas, 1.0f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
-        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-            b.rect,
-            (b.id == ButtonId::PlayPause) ? 14.0f : 7.0f,
-            (b.id == ButtonId::PlayPause) ? 14.0f : 7.0f);
-
-        if (b.id == ButtonId::PlayPause) {
-            brush_->SetColor(to_d2d(active_theme_.primary, hovered ? 1.0f : 0.90f));
-            render_target_->FillRoundedRectangle(rr, brush_.Get());
-        } else if (b.id == ButtonId::PinTop && always_on_top_) {
-            brush_->SetColor(to_d2d(active_theme_.primary, 0.30f));
-            render_target_->FillRoundedRectangle(rr, brush_.Get());
-        } else if (b.id == ButtonId::CompactToggle && compact_mode_) {
-            brush_->SetColor(to_d2d(active_theme_.primary, 0.30f));
-            render_target_->FillRoundedRectangle(rr, brush_.Get());
-        } else {
-            brush_->SetColor(to_d2d(active_theme_.surface, bg_alpha));
-            render_target_->FillRoundedRectangle(rr, brush_.Get());
-        }
-
-        const float cx = 0.5f * (b.rect.left + b.rect.right);
-        const float cy = 0.5f * (b.rect.top + b.rect.bottom);
-
-        switch (b.id) {
-            case ButtonId::PlayPause: {
-                brush_->SetColor(to_d2d(active_theme_.background, 1.0f));
-                if (snap.is_playing) {
-                    render_target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(cx - 5.0f, cy - 6.0f, cx - 1.5f, cy + 6.0f), 1.0f, 1.0f),
-                        brush_.Get());
-                    render_target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(cx + 1.5f, cy - 6.0f, cx + 5.0f, cy + 6.0f), 1.0f, 1.0f),
-                        brush_.Get());
-                } else {
-                    ComPtr<ID2D1PathGeometry> path;
-                    ComPtr<ID2D1GeometrySink> sink;
-                    if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) &&
-                        SUCCEEDED(path->Open(&sink))) {
-                        sink->BeginFigure(D2D1::Point2F(cx - 4.0f, cy - 6.5f), D2D1_FIGURE_BEGIN_FILLED);
-                        sink->AddLine(D2D1::Point2F(cx + 6.5f, cy));
-                        sink->AddLine(D2D1::Point2F(cx - 4.0f, cy + 6.5f));
-                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                        sink->Close();
-                        render_target_->FillGeometry(path.Get(), brush_.Get());
-                    }
-                }
-                break;
-            }
-            case ButtonId::PrevTrack: {
-                brush_->SetColor(to_d2d(active_theme_.text_primary, hovered ? 1.0f : 0.85f));
-                render_target_->FillRectangle(D2D1::RectF(cx - 5.5f, cy - 5.0f, cx - 3.5f, cy + 5.0f), brush_.Get());
-                ComPtr<ID2D1PathGeometry> path;
-                ComPtr<ID2D1GeometrySink> sink;
-                if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) &&
-                    SUCCEEDED(path->Open(&sink))) {
-                    sink->BeginFigure(D2D1::Point2F(cx + 5.0f, cy - 5.0f), D2D1_FIGURE_BEGIN_FILLED);
-                    sink->AddLine(D2D1::Point2F(cx - 2.5f, cy));
-                    sink->AddLine(D2D1::Point2F(cx + 5.0f, cy + 5.0f));
-                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink->Close();
-                    render_target_->FillGeometry(path.Get(), brush_.Get());
-                }
-                break;
-            }
-            case ButtonId::NextTrack: {
-                brush_->SetColor(to_d2d(active_theme_.text_primary, hovered ? 1.0f : 0.85f));
-                render_target_->FillRectangle(D2D1::RectF(cx + 3.5f, cy - 5.0f, cx + 5.5f, cy + 5.0f), brush_.Get());
-                ComPtr<ID2D1PathGeometry> path;
-                ComPtr<ID2D1GeometrySink> sink;
-                if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) &&
-                    SUCCEEDED(path->Open(&sink))) {
-                    sink->BeginFigure(D2D1::Point2F(cx - 5.0f, cy - 5.0f), D2D1_FIGURE_BEGIN_FILLED);
-                    sink->AddLine(D2D1::Point2F(cx + 2.5f, cy));
-                    sink->AddLine(D2D1::Point2F(cx - 5.0f, cy + 5.0f));
-                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink->Close();
-                    render_target_->FillGeometry(path.Get(), brush_.Get());
-                }
-                break;
-            }
-            case ButtonId::ModeSwitch: {
-                brush_->SetColor(to_d2d(active_theme_.text_primary, 0.95f));
-                const wchar_t* label = mode_label(mode_);
-                if (font_small_center_) {
-                    render_target_->DrawTextW(
-                        label, static_cast<UINT32>(wcslen(label)),
-                        font_small_center_.Get(), b.rect, brush_.Get());
-                }
-                break;
-            }
-            case ButtonId::ThemeSwitch: {
-                brush_->SetColor(to_d2d(active_theme_.primary, 0.95f));
-                render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 3.0f, cy), 4.5f, 4.5f), brush_.Get());
-                brush_->SetColor(to_d2d(active_theme_.secondary, 0.95f));
-                render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 3.5f, cy), 4.5f, 4.5f), brush_.Get());
-                break;
-            }
-            case ButtonId::PinTop: {
-                brush_->SetColor(to_d2d(always_on_top_ ? active_theme_.primary : active_theme_.text_muted, 0.95f));
-                const wchar_t* label = L"TOP";
-                if (font_small_center_) {
-                    render_target_->DrawTextW(label, 3, font_small_center_.Get(), b.rect, brush_.Get());
-                }
-                break;
-            }
-            case ButtonId::CompactToggle: {
-                brush_->SetColor(to_d2d(compact_mode_ ? active_theme_.primary : active_theme_.text_muted, 0.95f));
-                const wchar_t* label = compact_mode_ ? L"FULL" : L"MINI";
-                if (font_small_center_) {
-                    render_target_->DrawTextW(label, 4, font_small_center_.Get(), b.rect, brush_.Get());
-                }
-                break;
-            }
-            case ButtonId::Minimize:
-                brush_->SetColor(to_d2d(active_theme_.text_muted, hovered ? 1.0f : 0.85f));
-                render_target_->DrawLine(
-                    D2D1::Point2F(cx - 4.5f, cy + 3.0f),
-                    D2D1::Point2F(cx + 4.5f, cy + 3.0f),
-                    brush_.Get(), 1.6f);
-                break;
-            case ButtonId::Close:
-                brush_->SetColor(hovered ? D2D1::ColorF(1.0f, 0.42f, 0.46f, 1.0f)
-                                         : to_d2d(active_theme_.text_muted, 0.85f));
-                render_target_->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 4.0f), D2D1::Point2F(cx + 4.0f, cy + 4.0f), brush_.Get(), 1.6f);
-                render_target_->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), brush_.Get(), 1.6f);
-                break;
-            case ButtonId::None:
-                break;
-        }
-    }
-}
-
-void VisualizerWindow::draw_visualizer_canvas(float w, float h) {
-    const float top = compact_mode_ ? 82.0f : 98.0f;
-    const float bottom = compact_mode_ ? (h - 12.0f) : (h - 36.0f);
-    const D2D1_RECT_F area = D2D1::RectF(16.0f, top, w - 16.0f, bottom);
-
-    // Subtle recessed dark-glass panel
-    brush_->SetColor(to_d2d(active_theme_.surface, 0.60f));
-    render_target_->FillRoundedRectangle(D2D1::RoundedRect(area, 12.0f, 12.0f), brush_.Get());
-
-    const D2D1_RECT_F inner = D2D1::RectF(area.left + 10.0f, area.top + 10.0f, area.right - 10.0f, area.bottom - 10.0f);
+    const D2D1_RECT_F inner = D2D1::RectF(rc.left + 12.0f, rc.top + 10.0f, rc.right - 12.0f, rc.bottom - 10.0f);
     switch (mode_) {
         case VisualizerMode::SpectrumBars:   draw_spectrum_bars(inner); break;
         case VisualizerMode::Waveform:       draw_waveform(inner); break;
@@ -1048,7 +1138,7 @@ void VisualizerWindow::draw_spectrum_bars(const D2D1_RECT_F& area) {
     const float ah = area.bottom - area.top;
     const std::size_t n = bands.size();
     const float slot_w = aw / static_cast<float>(n);
-    const float bar_w = std::max(2.5f, slot_w * 0.64f);
+    const float bar_w = std::max(2.5f, slot_w * 0.62f);
     const float gap = (slot_w - bar_w) * 0.5f;
 
     for (std::size_t i = 0; i < n; ++i) {
@@ -1060,27 +1150,18 @@ void VisualizerWindow::draw_spectrum_bars(const D2D1_RECT_F& area) {
         const float by1 = area.bottom;
         const float by0 = by1 - bh;
 
-        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, t);
-
-        // Soft glow halo
-        brush_->SetColor(to_d2d(col, 0.18f + 0.16f * val));
+        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, t * 0.85f);
+        brush_->SetColor(to_d2d(col, live ? (0.94f - 0.24f * t) : 0.35f));
         render_target_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(bx0 - 1.5f, by0 - 2.0f, bx1 + 1.5f, by1), 3.0f, 3.0f),
+            D2D1::RoundedRect(D2D1::RectF(bx0, by0, bx1, by1), 2.5f, 2.5f),
             brush_.Get());
 
-        // Main vivid bar
-        brush_->SetColor(to_d2d(col, live ? 0.94f : 0.45f));
-        render_target_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(bx0, by0, bx1, by1), bar_w * 0.45f, bar_w * 0.45f),
-            brush_.Get());
-
-        // Floating peak cap
         if (live && i < peaks.size()) {
             const float p = std::clamp(peaks[i], val, 1.0f);
-            const float py = area.bottom - std::max(4.0f, p * (ah - 6.0f)) - 3.0f;
-            brush_->SetColor(to_d2d(active_theme_.accent, 0.92f));
+            const float py = area.bottom - std::max(4.0f, p * (ah - 6.0f)) - 4.0f;
+            brush_->SetColor(to_d2d(active_theme_.text_primary, 0.55f));
             render_target_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(bx0, py, bx1, py + 2.2f), 1.0f, 1.0f),
+                D2D1::RoundedRect(D2D1::RectF(bx0, py, bx1, py + 2.0f), 1.0f, 1.0f),
                 brush_.Get());
         }
     }
@@ -1096,9 +1177,14 @@ void VisualizerWindow::draw_waveform(const D2D1_RECT_F& area) {
     const float cy = 0.5f * (area.top + area.bottom);
     const float amp = ah * 0.44f;
 
-    // Center subtle baseline
-    brush_->SetColor(to_d2d(active_theme_.text_muted, 0.18f));
+    brush_->SetColor(to_d2d(active_theme_.border, 0.7f));
     render_target_->DrawLine(D2D1::Point2F(area.left, cy), D2D1::Point2F(area.right, cy), brush_.Get(), 1.0f);
+
+    float peak = 0.22f;
+    if (live) {
+        for (float s : wave) peak = std::max(peak, std::fabs(s));
+    }
+    const float gain = 0.90f / peak;
 
     ComPtr<ID2D1PathGeometry> path;
     ComPtr<ID2D1GeometrySink> sink;
@@ -1106,40 +1192,24 @@ void VisualizerWindow::draw_waveform(const D2D1_RECT_F& area) {
         return;
     }
 
-    float wave_peak = 0.22f;
-    if (live) {
-        for (float s : wave) {
-            wave_peak = std::max(wave_peak, std::fabs(s));
-        }
-    }
-    const float wave_gain = 0.90f / wave_peak;
-
     auto sample_y = [&](std::size_t idx) -> float {
         if (live) {
-            return cy - std::clamp(wave[idx] * wave_gain, -1.0f, 1.0f) * amp;
+            return cy - std::clamp(wave[idx] * gain, -1.0f, 1.0f) * amp;
         }
         const float t = static_cast<float>(idx) / static_cast<float>(wave.size() - 1);
-        const float s = std::sin(t * 14.0f - elapsed_time_ * 2.5f) * 0.14f * std::sin(t * 3.14159f);
-        return cy - s * amp;
+        return cy - std::sin(t * 14.0f - elapsed_time_ * 2.1f) * 0.12f * std::sin(t * 3.14159f) * amp;
     };
 
     sink->BeginFigure(D2D1::Point2F(area.left, sample_y(0)), D2D1_FIGURE_BEGIN_HOLLOW);
     for (std::size_t i = 1; i < wave.size(); ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(wave.size() - 1);
-        const float x = area.left + t * aw;
-        sink->AddLine(D2D1::Point2F(x, sample_y(i)));
+        sink->AddLine(D2D1::Point2F(area.left + t * aw, sample_y(i)));
     }
     sink->EndFigure(D2D1_FIGURE_END_OPEN);
     sink->Close();
 
-    brush_->SetColor(to_d2d(active_theme_.secondary, live ? 0.25f : 0.14f));
-    render_target_->DrawGeometry(path.Get(), brush_.Get(), 7.0f);
-
-    brush_->SetColor(to_d2d(active_theme_.primary, live ? 0.55f : 0.30f));
-    render_target_->DrawGeometry(path.Get(), brush_.Get(), 3.6f);
-
-    brush_->SetColor(to_d2d(active_theme_.accent, live ? 0.98f : 0.65f));
-    render_target_->DrawGeometry(path.Get(), brush_.Get(), 1.8f);
+    brush_->SetColor(to_d2d(active_theme_.primary, live ? 0.95f : 0.45f));
+    render_target_->DrawGeometry(path.Get(), brush_.Get(), 2.0f);
 }
 
 void VisualizerWindow::draw_radial_orb(const D2D1_RECT_F& area) {
@@ -1147,38 +1217,30 @@ void VisualizerWindow::draw_radial_orb(const D2D1_RECT_F& area) {
     const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
     if (bands.empty()) return;
 
-    const float aw = area.right - area.left;
-    const float ah = area.bottom - area.top;
     const float cx = 0.5f * (area.left + area.right);
     const float cy = 0.5f * (area.top + area.bottom);
-    const float max_r = std::min(aw, ah) * 0.47f;
-    const float base_r = max_r * (0.42f + 0.08f * analyzer_.beat_pulse());
+    const float max_r = std::min(area.right - area.left, area.bottom - area.top) * 0.47f;
+    const float base_r = max_r * (0.44f + 0.06f * analyzer_.beat_pulse());
 
-    // Inner pulsing core
-    brush_->SetColor(to_d2d(active_theme_.primary, 0.20f + 0.28f * analyzer_.beat_pulse()));
-    render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), base_r * 0.92f, base_r * 0.92f), brush_.Get());
-
-    brush_->SetColor(to_d2d(active_theme_.accent, 0.60f + 0.35f * analyzer_.beat_pulse()));
-    render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), base_r, base_r), brush_.Get(), 1.6f);
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), base_r, base_r), brush_.Get(), 1.2f);
 
     const std::size_t n = bands.size();
-    const float rot = elapsed_time_ * 0.25f;
+    const float rot = elapsed_time_ * 0.18f;
     for (std::size_t i = 0; i < n; ++i) {
         const float frac = static_cast<float>(i) / static_cast<float>(n);
         const float angle = rot + frac * kTwoPi;
         const float val = std::clamp(bands[i], 0.02f, 1.0f);
         const float r0 = base_r + 3.0f;
         const float r1 = r0 + val * (max_r - base_r);
-
-        const float cos_a = std::cos(angle);
-        const float sin_a = std::sin(angle);
-        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, frac);
-
-        brush_->SetColor(to_d2d(col, live ? 0.94f : 0.48f));
+        const float ca = std::cos(angle);
+        const float sa = std::sin(angle);
+        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, frac * 0.8f);
+        brush_->SetColor(to_d2d(col, live ? 0.92f : 0.40f));
         render_target_->DrawLine(
-            D2D1::Point2F(cx + cos_a * r0, cy + sin_a * r0),
-            D2D1::Point2F(cx + cos_a * r1, cy + sin_a * r1),
-            brush_.Get(), compact_mode_ ? 2.2f : 3.2f);
+            D2D1::Point2F(cx + ca * r0, cy + sa * r0),
+            D2D1::Point2F(cx + ca * r1, cy + sa * r1),
+            brush_.Get(), 2.6f);
     }
 }
 
@@ -1192,56 +1254,451 @@ void VisualizerWindow::draw_mirror_spectrum(const D2D1_RECT_F& area) {
     const float cy = 0.5f * (area.top + area.bottom);
     const std::size_t n = bands.size();
     const float slot_w = aw / static_cast<float>(n);
-    const float bar_w = std::max(2.5f, slot_w * 0.62f);
+    const float bar_w = std::max(2.5f, slot_w * 0.60f);
     const float gap = (slot_w - bar_w) * 0.5f;
 
-    brush_->SetColor(to_d2d(active_theme_.accent, 0.25f));
+    brush_->SetColor(to_d2d(active_theme_.border, 0.7f));
     render_target_->DrawLine(D2D1::Point2F(area.left, cy), D2D1::Point2F(area.right, cy), brush_.Get(), 1.0f);
 
     for (std::size_t i = 0; i < n; ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(std::max<std::size_t>(1, n - 1));
         const float val = std::clamp(bands[i], 0.03f, 1.0f);
-        const float half_h = std::max(2.0f, val * ah * 0.47f);
+        const float half_h = std::max(2.0f, val * ah * 0.46f);
         const float bx0 = area.left + static_cast<float>(i) * slot_w + gap;
         const float bx1 = bx0 + bar_w;
-
-        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.secondary, active_theme_.primary, t);
-        brush_->SetColor(to_d2d(col, live ? 0.92f : 0.46f));
+        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, t * 0.85f);
+        brush_->SetColor(to_d2d(col, live ? 0.90f : 0.36f));
         render_target_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(bx0, cy - half_h, bx1, cy + half_h), bar_w * 0.45f, bar_w * 0.45f),
+            D2D1::RoundedRect(D2D1::RectF(bx0, cy - half_h, bx1, cy + half_h), 2.5f, 2.5f),
             brush_.Get());
     }
 }
 
-void VisualizerWindow::draw_footer(float w, float h, const MediaSnapshot& snap) {
-    (void)snap;
-    const float y0 = h - 30.0f;
-    const float y1 = h - 8.0f;
+void VisualizerWindow::draw_footer_controls() {
+    // Segmented Mode Switcher
+    const D2D1_RECT_F seg_rc = to_rect(layout_.mode_group_rect);
+    brush_->SetColor(to_d2d(active_theme_.canvas, 1.0f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(seg_rc, 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(seg_rc, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
-    const bool active = analyzer_.is_active();
-    const bool capturing = capture_.is_capturing();
-    brush_->SetColor(active ? to_d2d(active_theme_.primary, 0.98f)
-                            : (capturing ? D2D1::ColorF(0.35f, 0.85f, 0.55f, 0.9f)
-                                         : D2D1::ColorF(0.95f, 0.40f, 0.40f, 0.9f)));
-    render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(22.0f, 0.5f * (y0 + y1)), 3.8f, 3.8f), brush_.Get());
+    const std::array<std::pair<ControlId, VisualizerMode>, 4> tabs{{
+        {ControlId::ModeSpectrum, VisualizerMode::SpectrumBars},
+        {ControlId::ModeWave, VisualizerMode::Waveform},
+        {ControlId::ModeOrb, VisualizerMode::RadialOrb},
+        {ControlId::ModeMirror, VisualizerMode::MirrorSpectrum},
+    }};
 
-    const std::wstring dev = capture_.device_name();
-    const std::wstring status = active
-        ? (dev + L" · " + std::to_wstring(capture_.sample_rate() / 1000) + L" кГц · " + active_theme_.name)
-        : (capturing ? (L"Ожидание звука (" + dev + L") · " + active_theme_.name)
-                     : L"Поиск аудиоустройства...");
+    for (const auto& box : layout_.hit_boxes) {
+        if (!is_mode_control(box.id)) continue;
+        VisualizerMode tab_mode = VisualizerMode::SpectrumBars;
+        for (const auto& [cid, vm] : tabs) {
+            if (cid == box.id) tab_mode = vm;
+        }
+        const bool active = (tab_mode == mode_);
+        const bool hov = (hovered_id_ == box.id);
+        if (active || hov) {
+            brush_->SetColor(to_d2d(active_theme_.control, active ? 1.0f : 0.55f));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(to_rect(box.rect), 6.0f, 6.0f), brush_.Get());
+        }
+        if (font_caption_center_) {
+            const wchar_t* lbl = mode_label(tab_mode);
+            brush_->SetColor(to_d2d(active ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            render_target_->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)),
+                                      font_caption_center_.Get(), to_rect(box.rect), brush_.Get());
+        }
+    }
 
-    if (font_small_) {
-        brush_->SetColor(to_d2d(active_theme_.text_muted, 0.88f));
-        render_target_->DrawTextW(
-            status.c_str(), static_cast<UINT32>(status.size()),
-            font_small_.Get(), D2D1::RectF(32.0f, y0, w - 180.0f, y1), brush_.Get());
+    // Volume Mute Icon + Slider + Percentage
+    for (const auto& box : layout_.hit_boxes) {
+        if (box.id == ControlId::MuteToggle) {
+            const bool hov = (hovered_id_ == ControlId::MuteToggle);
+            if (hov) {
+                brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+                render_target_->FillRoundedRectangle(D2D1::RoundedRect(to_rect(box.rect), 6.0f, 6.0f), brush_.Get());
+            }
+            draw_control_icon(ControlId::MuteToggle, box.rect, hov, false);
+            break;
+        }
+    }
 
-        const wchar_t* hint = L"[1-4] Режим · [T] Тема · [Space] Пауза";
-        D2D1_RECT_F hint_rc = D2D1::RectF(w - 235.0f, y0, w - 16.0f, y1);
-        font_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-        render_target_->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), font_small_.Get(), hint_rc, brush_.Get());
-        font_small_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    const float vol = capture_.is_muted() ? 0.0f : capture_.master_volume();
+    const float vy = layout_.volume_bar.y + layout_.volume_bar.h * 0.5f;
+    brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+    render_target_->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(layout_.volume_bar.x, vy - 2.0f, layout_.volume_bar.right(), vy + 2.0f), 2.0f, 2.0f),
+        brush_.Get());
+
+    const float fill_x = layout_.volume_bar.x + layout_.volume_bar.w * vol;
+    if (fill_x > layout_.volume_bar.x + 1.0f) {
+        brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
+        render_target_->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(layout_.volume_bar.x, vy - 2.0f, fill_x, vy + 2.0f), 2.0f, 2.0f),
+            brush_.Get());
+    }
+    const float knob_r = (hovered_id_ == ControlId::VolumeBar || dragging_volume_) ? 5.0f : 4.0f;
+    brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
+    render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fill_x, vy), knob_r, knob_r), brush_.Get());
+
+    if (font_mono_right_) {
+        const int pct = static_cast<int>(std::lround(vol * 100.0f));
+        const std::wstring pct_s = std::to_wstring(pct) + L"%";
+        brush_->SetColor(to_d2d(active_theme_.text_muted, 1.0f));
+        render_target_->DrawTextW(pct_s.c_str(), static_cast<UINT32>(pct_s.size()),
+                                  font_mono_right_.Get(), to_rect(layout_.volume_pct_rect), brush_.Get());
+    }
+}
+
+void VisualizerWindow::draw_slim_dock(const MediaSnapshot& snap) {
+    const D2D1_RECT_F art_rc = to_rect(layout_.album_art);
+    const D2D1_ROUNDED_RECT art_rr = D2D1::RoundedRect(art_rc, 8.0f, 8.0f);
+    brush_->SetColor(to_d2d(active_theme_.surface, 1.0f));
+    render_target_->FillRoundedRectangle(art_rr, brush_.Get());
+    if (cover_bitmap_) {
+        ComPtr<ID2D1RoundedRectangleGeometry> clip_geo;
+        if (SUCCEEDED(d2d_factory_->CreateRoundedRectangleGeometry(art_rr, &clip_geo))) {
+            ComPtr<ID2D1Layer> layer;
+            if (SUCCEEDED(render_target_->CreateLayer(&layer))) {
+                render_target_->PushLayer(D2D1::LayerParameters(art_rc, clip_geo.Get()), layer.Get());
+                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rc);
+                render_target_->PopLayer();
+            } else {
+                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rc);
+            }
+        }
+    } else {
+        const float cx = 0.5f * (art_rc.left + art_rc.right);
+        const float cy = 0.5f * (art_rc.top + art_rc.bottom);
+        brush_->SetColor(to_d2d(active_theme_.primary, 0.90f));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.0f, 5.0f), brush_.Get());
+    }
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(art_rr, brush_.Get(), 1.0f);
+
+    const auto formatted = pulse::core::format_track_display(
+        snap.title, snap.artist, snap.album, snap.app_id);
+    if (font_title_) {
+        brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
+        render_target_->DrawTextW(formatted.primary.c_str(), static_cast<UINT32>(formatted.primary.size()),
+                                  font_title_.Get(), to_rect(layout_.title_rect), brush_.Get());
+    }
+    if (font_artist_) {
+        std::wstring sub = formatted.secondary;
+        if (snap.duration_seconds > 0) {
+            sub += L" · " + pulse::core::format_duration(effective_position_seconds(snap)) +
+                   L" / " + pulse::core::format_duration(snap.duration_seconds);
+        }
+        brush_->SetColor(to_d2d(active_theme_.text_secondary, 1.0f));
+        render_target_->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()),
+                                  font_artist_.Get(), to_rect(layout_.artist_rect), brush_.Get());
+    }
+
+    // Inline 10-bar micro-spectrum
+    const bool live = analyzer_.is_active();
+    const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
+    constexpr std::size_t kMicroBars = 10;
+    const float slot_w = layout_.micro_spectrum.w / static_cast<float>(kMicroBars);
+    for (std::size_t i = 0; i < kMicroBars && !bands.empty(); ++i) {
+        const std::size_t src_idx = (i * bands.size()) / kMicroBars;
+        const float val = std::clamp(bands[src_idx], 0.08f, 1.0f);
+        const float bh = std::max(3.0f, val * layout_.micro_spectrum.h);
+        const float bx = layout_.micro_spectrum.x + static_cast<float>(i) * slot_w + 1.5f;
+        const float by = layout_.micro_spectrum.bottom() - bh;
+        brush_->SetColor(to_d2d(active_theme_.primary, live ? (0.90f - 0.04f * i) : 0.35f));
+        render_target_->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(bx, by, bx + slot_w - 3.0f, layout_.micro_spectrum.bottom()), 2.0f, 2.0f),
+            brush_.Get());
+    }
+
+    for (const auto& box : layout_.hit_boxes) {
+        const bool hov = (hovered_id_ == box.id);
+        if (box.id == ControlId::PlayPause) {
+            brush_->SetColor(to_d2d(active_theme_.text_primary, hov ? 0.90f : 1.0f));
+            const float r = box.rect.w * 0.5f;
+            render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(box.rect.x + r, box.rect.y + r), r, r), brush_.Get());
+        } else if (hov) {
+            brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(to_rect(box.rect), 7.0f, 7.0f), brush_.Get());
+        }
+        draw_control_icon(box.id, box.rect, hov, snap.is_playing);
+    }
+}
+
+void VisualizerWindow::draw_settings_popover() {
+    const D2D1_RECT_F pop_rc = to_rect(layout_.settings_popover);
+    brush_->SetColor(to_d2d(active_theme_.surface, 0.98f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(pop_rc, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(pop_rc, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
+    if (font_caption_) {
+        const wchar_t* h1 = L"ЦВЕТОВАЯ ТЕМА";
+        brush_->SetColor(to_d2d(active_theme_.text_muted, 1.0f));
+        render_target_->DrawTextW(h1, static_cast<UINT32>(wcslen(h1)), font_caption_.Get(),
+                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 10.0f, pop_rc.right - 14.0f, pop_rc.top + 28.0f),
+                                  brush_.Get());
+    }
+
+    const auto themes = pulse::core::builtin_themes();
+    for (const auto& box : layout_.hit_boxes) {
+        if (!layout_.settings_popover.contains(box.rect.x + 1.0f, box.rect.y + 1.0f)) continue;
+
+        const int raw = static_cast<int>(box.id);
+        if (raw >= static_cast<int>(ControlId::Theme0) && raw <= static_cast<int>(ControlId::Theme4)) {
+            const std::size_t idx = static_cast<std::size_t>(raw - static_cast<int>(ControlId::Theme0));
+            if (idx >= themes.size()) continue;
+            const bool active = (idx == theme_index_);
+            const bool hov = (hovered_id_ == box.id);
+            const D2D1_RECT_F rc = to_rect(box.rect);
+            brush_->SetColor(to_d2d(active ? active_theme_.control : (hov ? active_theme_.control : active_theme_.canvas), 1.0f));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
+            brush_->SetColor(to_d2d(active ? active_theme_.primary : active_theme_.border, 1.0f));
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get(), 1.0f);
+
+            const float cy = 0.5f * (rc.top + rc.bottom);
+            brush_->SetColor(to_d2d(themes[idx].primary, 1.0f));
+            render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rc.left + 10.0f, cy), 3.8f, 3.8f), brush_.Get());
+
+            if (font_caption_) {
+                brush_->SetColor(to_d2d(active ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+                render_target_->DrawTextW(
+                    themes[idx].name.c_str(), static_cast<UINT32>(themes[idx].name.size()),
+                    font_caption_.Get(), D2D1::RectF(rc.left + 18.0f, rc.top, rc.right - 4.0f, rc.bottom),
+                    brush_.Get());
+            }
+        } else if (box.id == ControlId::PinTop || box.id == ControlId::ToggleDock ||
+                   box.id == ControlId::ToggleCloseToTray) {
+            const D2D1_RECT_F rc = to_rect(box.rect);
+            if (hovered_id_ == box.id) {
+                brush_->SetColor(to_d2d(active_theme_.control, 0.8f));
+                render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
+            }
+            const wchar_t* label = L"";
+            bool on = false;
+            if (box.id == ControlId::PinTop) {
+                label = L"Поверх всех окон [P]";
+                on = always_on_top_;
+            } else if (box.id == ControlId::ToggleDock) {
+                label = L"Компактный режим [C]";
+                on = (layout_mode_ == LayoutMode::SlimDock);
+            } else {
+                label = L"Сворачивать в трей при ×";
+                on = close_to_tray_;
+            }
+
+            if (font_caption_) {
+                brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
+                render_target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)),
+                                          font_caption_.Get(),
+                                          D2D1::RectF(rc.left + 6.0f, rc.top, rc.right - 40.0f, rc.bottom),
+                                          brush_.Get());
+            }
+            const float cy = 0.5f * (rc.top + rc.bottom);
+            const D2D1_RECT_F sw_rc = D2D1::RectF(rc.right - 34.0f, cy - 8.5f, rc.right - 4.0f, cy + 8.5f);
+            brush_->SetColor(to_d2d(on ? active_theme_.primary : active_theme_.control, 1.0f));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(sw_rc, 8.5f, 8.5f), brush_.Get());
+            brush_->SetColor(to_d2d(on ? active_theme_.background : active_theme_.text_primary, 1.0f));
+            render_target_->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(on ? (sw_rc.right - 8.5f) : (sw_rc.left + 8.5f), cy), 5.5f, 5.5f),
+                brush_.Get());
+        }
+    }
+
+    if (font_caption_) {
+        const wchar_t* h2 = L"ОКНО И ПОВЕДЕНИЕ";
+        brush_->SetColor(to_d2d(active_theme_.text_muted, 1.0f));
+        render_target_->DrawTextW(h2, static_cast<UINT32>(wcslen(h2)), font_caption_.Get(),
+                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 96.0f, pop_rc.right - 14.0f, pop_rc.top + 114.0f),
+                                  brush_.Get());
+    }
+}
+
+void VisualizerWindow::draw_device_popover() {
+    const D2D1_RECT_F pop_rc = to_rect(layout_.device_popover);
+    brush_->SetColor(to_d2d(active_theme_.surface, 0.98f));
+    render_target_->FillRoundedRectangle(D2D1::RoundedRect(pop_rc, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(D2D1::RoundedRect(pop_rc, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
+    const std::wstring cur_id = capture_.selected_device_id();
+    for (const auto& box : layout_.hit_boxes) {
+        const int raw = static_cast<int>(box.id);
+        const int base = static_cast<int>(ControlId::DeviceItem0);
+        if (raw < base) continue;
+        const std::size_t idx = static_cast<std::size_t>(raw - base);
+        if (idx >= cached_devices_.size()) continue;
+
+        const bool selected = (cached_devices_[idx].id == cur_id);
+        const bool hov = (hovered_id_ == box.id);
+        const D2D1_RECT_F rc = to_rect(box.rect);
+        if (selected || hov) {
+            brush_->SetColor(to_d2d(active_theme_.control, selected ? 1.0f : 0.7f));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
+        }
+        const float cy = 0.5f * (rc.top + rc.bottom);
+        if (selected) {
+            brush_->SetColor(to_d2d(active_theme_.primary, 1.0f));
+            render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rc.left + 10.0f, cy), 3.0f, 3.0f), brush_.Get());
+        }
+        if (font_caption_) {
+            brush_->SetColor(to_d2d(selected ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            render_target_->DrawTextW(
+                cached_devices_[idx].name.c_str(), static_cast<UINT32>(cached_devices_[idx].name.size()),
+                font_caption_.Get(), D2D1::RectF(rc.left + 20.0f, rc.top, rc.right - 8.0f, rc.bottom),
+                brush_.Get());
+        }
+    }
+}
+
+void VisualizerWindow::draw_control_icon(ControlId id, const UiRect& r, bool hovered, bool is_playing) {
+    const float cx = r.x + r.w * 0.5f;
+    const float cy = r.y + r.h * 0.5f;
+
+    switch (id) {
+        case ControlId::PinTop: {
+            brush_->SetColor(to_d2d(always_on_top_ ? active_theme_.primary
+                                                   : (hovered ? active_theme_.text_primary : active_theme_.text_secondary),
+                                    1.0f));
+            render_target_->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 5.0f), D2D1::Point2F(cx + 4.0f, cy - 5.0f), brush_.Get(), 1.4f);
+            render_target_->DrawLine(D2D1::Point2F(cx - 2.5f, cy - 5.0f), D2D1::Point2F(cx - 3.5f, cy + 1.0f), brush_.Get(), 1.3f);
+            render_target_->DrawLine(D2D1::Point2F(cx + 2.5f, cy - 5.0f), D2D1::Point2F(cx + 3.5f, cy + 1.0f), brush_.Get(), 1.3f);
+            render_target_->DrawLine(D2D1::Point2F(cx - 5.0f, cy + 1.0f), D2D1::Point2F(cx + 5.0f, cy + 1.0f), brush_.Get(), 1.4f);
+            render_target_->DrawLine(D2D1::Point2F(cx, cy + 1.0f), D2D1::Point2F(cx, cy + 6.0f), brush_.Get(), 1.4f);
+            break;
+        }
+        case ControlId::ToggleDock: {
+            brush_->SetColor(to_d2d(hovered ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            render_target_->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 4.5f, cx + 5.5f, cy + 4.5f), 2.0f, 2.0f),
+                brush_.Get(), 1.3f);
+            const float split_y = (layout_mode_ == LayoutMode::SlimDock) ? (cy - 1.5f) : (cy + 1.5f);
+            render_target_->DrawLine(D2D1::Point2F(cx - 5.5f, split_y), D2D1::Point2F(cx + 5.5f, split_y), brush_.Get(), 1.3f);
+            break;
+        }
+        case ControlId::ToggleSettings: {
+            brush_->SetColor(to_d2d(settings_open_ ? active_theme_.primary
+                                                   : (hovered ? active_theme_.text_primary : active_theme_.text_secondary),
+                                    1.0f));
+            render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 3.0f), brush_.Get(), 1.4f);
+            for (int i = 0; i < 6; ++i) {
+                const float a = static_cast<float>(i) * (kTwoPi / 6.0f);
+                const float ca = std::cos(a);
+                const float sa = std::sin(a);
+                render_target_->DrawLine(
+                    D2D1::Point2F(cx + ca * 4.2f, cy + sa * 4.2f),
+                    D2D1::Point2F(cx + ca * 6.0f, cy + sa * 6.0f),
+                    brush_.Get(), 1.4f);
+            }
+            break;
+        }
+        case ControlId::Minimize: {
+            brush_->SetColor(to_d2d(hovered ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            render_target_->DrawLine(D2D1::Point2F(cx - 4.5f, cy + 2.5f), D2D1::Point2F(cx + 4.5f, cy + 2.5f), brush_.Get(), 1.5f);
+            break;
+        }
+        case ControlId::Close: {
+            brush_->SetColor(hovered ? D2D1::ColorF(0.97f, 0.44f, 0.44f, 1.0f)
+                                     : to_d2d(active_theme_.text_secondary, 1.0f));
+            render_target_->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 4.0f), D2D1::Point2F(cx + 4.0f, cy + 4.0f), brush_.Get(), 1.5f);
+            render_target_->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), brush_.Get(), 1.5f);
+            break;
+        }
+        case ControlId::DeviceSwitch: {
+            const float hx = r.x + 13.0f;
+            brush_->SetColor(to_d2d(active_theme_.text_secondary, 1.0f));
+            render_target_->DrawLine(D2D1::Point2F(hx - 4.0f, cy + 1.0f), D2D1::Point2F(hx - 4.0f, cy - 1.5f), brush_.Get(), 1.2f);
+            render_target_->DrawLine(D2D1::Point2F(hx - 4.0f, cy - 1.5f), D2D1::Point2F(hx, cy - 4.5f), brush_.Get(), 1.2f);
+            render_target_->DrawLine(D2D1::Point2F(hx, cy - 4.5f), D2D1::Point2F(hx + 4.0f, cy - 1.5f), brush_.Get(), 1.2f);
+            render_target_->DrawLine(D2D1::Point2F(hx + 4.0f, cy - 1.5f), D2D1::Point2F(hx + 4.0f, cy + 1.0f), brush_.Get(), 1.2f);
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hx - 5.0f, cy + 0.5f, hx - 2.6f, cy + 4.5f), 1.0f, 1.0f), brush_.Get());
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hx + 2.6f, cy + 0.5f, hx + 5.0f, cy + 4.5f), 1.0f, 1.0f), brush_.Get());
+            // Chevron on right
+            const float chx = r.right() - 12.0f;
+            render_target_->DrawLine(D2D1::Point2F(chx - 3.0f, cy - 1.5f), D2D1::Point2F(chx, cy + 1.5f), brush_.Get(), 1.3f);
+            render_target_->DrawLine(D2D1::Point2F(chx, cy + 1.5f), D2D1::Point2F(chx + 3.0f, cy - 1.5f), brush_.Get(), 1.3f);
+            break;
+        }
+        case ControlId::PlayPause: {
+            brush_->SetColor(to_d2d(active_theme_.background, 1.0f));
+            if (is_playing) {
+                render_target_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(cx - 4.5f, cy - 5.5f, cx - 1.5f, cy + 5.5f), 1.0f, 1.0f), brush_.Get());
+                render_target_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(cx + 1.5f, cy - 5.5f, cx + 4.5f, cy + 5.5f), 1.0f, 1.0f), brush_.Get());
+            } else {
+                ComPtr<ID2D1PathGeometry> path;
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+                    sink->BeginFigure(D2D1::Point2F(cx - 3.5f, cy - 6.0f), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLine(D2D1::Point2F(cx + 6.0f, cy));
+                    sink->AddLine(D2D1::Point2F(cx - 3.5f, cy + 6.0f));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    render_target_->FillGeometry(path.Get(), brush_.Get());
+                }
+            }
+            break;
+        }
+        case ControlId::PrevTrack: {
+            brush_->SetColor(to_d2d(hovered ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            render_target_->FillRectangle(D2D1::RectF(cx - 5.5f, cy - 4.8f, cx - 3.7f, cy + 4.8f), brush_.Get());
+            ComPtr<ID2D1PathGeometry> path;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx + 5.0f, cy - 4.8f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx - 2.0f, cy));
+                sink->AddLine(D2D1::Point2F(cx + 5.0f, cy + 4.8f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                render_target_->FillGeometry(path.Get(), brush_.Get());
+            }
+            break;
+        }
+        case ControlId::NextTrack: {
+            brush_->SetColor(to_d2d(hovered ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            render_target_->FillRectangle(D2D1::RectF(cx + 3.7f, cy - 4.8f, cx + 5.5f, cy + 4.8f), brush_.Get());
+            ComPtr<ID2D1PathGeometry> path;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx - 5.0f, cy - 4.8f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx + 2.0f, cy));
+                sink->AddLine(D2D1::Point2F(cx - 5.0f, cy + 4.8f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                render_target_->FillGeometry(path.Get(), brush_.Get());
+            }
+            break;
+        }
+        case ControlId::MuteToggle: {
+            const bool muted = capture_.is_muted();
+            brush_->SetColor(muted ? D2D1::ColorF(0.95f, 0.45f, 0.45f, 1.0f)
+                                   : to_d2d(hovered ? active_theme_.text_primary : active_theme_.text_secondary, 1.0f));
+            ComPtr<ID2D1PathGeometry> path;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx - 6.0f, cy - 2.2f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx - 3.0f, cy - 2.2f));
+                sink->AddLine(D2D1::Point2F(cx + 0.5f, cy - 5.0f));
+                sink->AddLine(D2D1::Point2F(cx + 0.5f, cy + 5.0f));
+                sink->AddLine(D2D1::Point2F(cx - 3.0f, cy + 2.2f));
+                sink->AddLine(D2D1::Point2F(cx - 6.0f, cy + 2.2f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                render_target_->FillGeometry(path.Get(), brush_.Get());
+            }
+            if (muted) {
+                render_target_->DrawLine(D2D1::Point2F(cx + 2.5f, cy - 2.5f), D2D1::Point2F(cx + 6.5f, cy + 2.5f), brush_.Get(), 1.4f);
+                render_target_->DrawLine(D2D1::Point2F(cx + 6.5f, cy - 2.5f), D2D1::Point2F(cx + 2.5f, cy + 2.5f), brush_.Get(), 1.4f);
+            } else {
+                render_target_->DrawLine(D2D1::Point2F(cx + 3.0f, cy - 2.5f), D2D1::Point2F(cx + 3.8f, cy), brush_.Get(), 1.3f);
+                render_target_->DrawLine(D2D1::Point2F(cx + 3.8f, cy), D2D1::Point2F(cx + 3.0f, cy + 2.5f), brush_.Get(), 1.3f);
+                render_target_->DrawLine(D2D1::Point2F(cx + 5.2f, cy - 4.2f), D2D1::Point2F(cx + 6.2f, cy), brush_.Get(), 1.3f);
+                render_target_->DrawLine(D2D1::Point2F(cx + 6.2f, cy), D2D1::Point2F(cx + 5.2f, cy + 4.2f), brush_.Get(), 1.3f);
+            }
+            break;
+        }
+        default:
+            break;
     }
 }
 

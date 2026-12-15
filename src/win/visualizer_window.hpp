@@ -2,6 +2,7 @@
 
 #include "core/audio_analyzer.hpp"
 #include "core/themes.hpp"
+#include "core/ui_layout.hpp"
 #include "win/smtc_client.hpp"
 #include "win/wasapi_capture.hpp"
 
@@ -18,7 +19,6 @@
 #include <shellapi.h>
 #include <wrl/client.h>
 
-#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -43,24 +43,6 @@ public:
     int run_message_loop();
 
 private:
-    enum class ButtonId {
-        None = 0,
-        PrevTrack,
-        PlayPause,
-        NextTrack,
-        ModeSwitch,
-        ThemeSwitch,
-        PinTop,
-        CompactToggle,
-        Minimize,
-        Close,
-    };
-
-    struct UiButton {
-        ButtonId id = ButtonId::None;
-        D2D1_RECT_F rect{};
-    };
-
     static LRESULT CALLBACK wnd_proc_static(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT wnd_proc(UINT msg, WPARAM wp, LPARAM lp);
 
@@ -69,30 +51,36 @@ private:
 
     void on_tick();
     void on_render();
-    void update_layout();
-    void apply_window_size(bool compact);
+    void rebuild_layout();
+    void switch_layout_mode(pulse::core::LayoutMode next_mode);
     void set_always_on_top(bool enabled);
     void toggle_visibility();
     void cycle_mode();
     void cycle_theme();
 
-    ButtonId hit_test(float dip_x, float dip_y) const noexcept;
-    void handle_button_click(ButtonId id);
+    void handle_control_click(pulse::core::ControlId id, float dip_x);
     void show_tray_menu();
     void update_cover_bitmap(const MediaSnapshot& snap);
     void update_smooth_theme(float dt, const MediaSnapshot& snap);
+    std::int64_t effective_position_seconds(const MediaSnapshot& snap) const noexcept;
 
-    void draw_background_and_glow(float w, float h);
-    void draw_header(float w, float h, const MediaSnapshot& snap);
-    void draw_visualizer_canvas(float w, float h);
+    void draw_shell(float w, float h);
+    void draw_top_chrome(const MediaSnapshot& snap);
+    void draw_player_row(const MediaSnapshot& snap);
+    void draw_visualizer_canvas();
     void draw_spectrum_bars(const D2D1_RECT_F& area);
     void draw_waveform(const D2D1_RECT_F& area);
     void draw_radial_orb(const D2D1_RECT_F& area);
     void draw_mirror_spectrum(const D2D1_RECT_F& area);
-    void draw_footer(float w, float h, const MediaSnapshot& snap);
-    void draw_buttons(const MediaSnapshot& snap);
+    void draw_footer_controls();
+    void draw_slim_dock(const MediaSnapshot& snap);
+    void draw_settings_popover();
+    void draw_device_popover();
+    void draw_control_icon(pulse::core::ControlId id, const pulse::core::UiRect& r,
+                           bool hovered, bool is_playing);
 
     D2D1_COLOR_F to_d2d(pulse::core::ColorRgb c, float alpha = 1.0f) const noexcept;
+    D2D1_RECT_F to_rect(const pulse::core::UiRect& r) const noexcept;
     float px_to_dip(int px) const noexcept;
     int dip_to_px(float dip) const noexcept;
 
@@ -112,22 +100,36 @@ private:
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> render_target_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_title_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_subtitle_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_small_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_small_center_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_artist_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_caption_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_caption_center_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_mono_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_mono_right_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> cover_bitmap_;
     std::uint64_t uploaded_thumb_rev_ = 0;
 
     VisualizerMode mode_ = VisualizerMode::SpectrumBars;
+    pulse::core::LayoutMode layout_mode_ = pulse::core::LayoutMode::StudioCard;
     std::size_t theme_index_ = 0;
     pulse::core::VisualizerTheme active_theme_{};
     bool always_on_top_ = false;
-    bool compact_mode_ = false;
+    bool close_to_tray_ = false;
     bool hidden_to_tray_ = false;
+    bool settings_open_ = false;
+    bool device_menu_open_ = false;
 
-    ButtonId hovered_btn_ = ButtonId::None;
-    ButtonId pressed_btn_ = ButtonId::None;
-    std::vector<UiButton> buttons_;
+    float studio_width_dip_ = 520.0f;
+    float studio_height_dip_ = 296.0f;
+    pulse::core::StudioLayout layout_{};
+    std::vector<AudioDeviceInfo> cached_devices_;
+
+    pulse::core::ControlId hovered_id_ = pulse::core::ControlId::None;
+    pulse::core::ControlId pressed_id_ = pulse::core::ControlId::None;
+    bool dragging_seek_ = false;
+    bool dragging_volume_ = false;
+    float seek_preview_ratio_ = 0.0f;
+    std::int64_t optimistic_seek_sec_ = -1;
+    std::uint64_t optimistic_seek_ms_ = 0;
 
     std::vector<float> audio_drain_buf_;
     std::vector<float> ambient_bands_;

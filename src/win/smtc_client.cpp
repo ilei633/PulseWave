@@ -19,8 +19,6 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
-#include <chrono>
-#include <cstring>
 #include <optional>
 #include <vector>
 
@@ -35,12 +33,13 @@ using winrt::Windows::Storage::Streams::IRandomAccessStreamReference;
 
 namespace {
 
-void send_media_key_fallback(SmtcClient::Command cmd) noexcept {
-    WORD vk = VK_MEDIA_PLAY_PAUSE;
+void send_media_key_fallback(SmtcClient::CommandType cmd) noexcept {
+    WORD vk = 0;
     switch (cmd) {
-        case SmtcClient::Command::TogglePlayPause: vk = VK_MEDIA_PLAY_PAUSE; break;
-        case SmtcClient::Command::NextTrack:       vk = VK_MEDIA_NEXT_TRACK; break;
-        case SmtcClient::Command::PreviousTrack:   vk = VK_MEDIA_PREV_TRACK; break;
+        case SmtcClient::CommandType::TogglePlayPause: vk = VK_MEDIA_PLAY_PAUSE; break;
+        case SmtcClient::CommandType::NextTrack:       vk = VK_MEDIA_NEXT_TRACK; break;
+        case SmtcClient::CommandType::PreviousTrack:   vk = VK_MEDIA_PREV_TRACK; break;
+        case SmtcClient::CommandType::SeekToSeconds:   return;
     }
     INPUT inputs[2]{};
     inputs[0].type = INPUT_KEYBOARD;
@@ -62,31 +61,21 @@ bool decode_thumbnail_pbgra(const IRandomAccessStreamReference& thumb_ref,
 
     try {
         auto stream = thumb_ref.OpenReadAsync().get();
-        if (!stream) {
-            return false;
-        }
+        if (!stream) return false;
         const std::uint64_t size64 = stream.Size();
-        if (size64 == 0 || size64 > 16ull * 1024ull * 1024ull) {
-            return false;
-        }
+        if (size64 == 0 || size64 > 16ull * 1024ull * 1024ull) return false;
         const auto size32 = static_cast<std::uint32_t>(size64);
 
         DataReader reader(stream.GetInputStreamAt(0));
         const std::uint32_t loaded = reader.LoadAsync(size32).get();
-        if (loaded == 0) {
-            return false;
-        }
+        if (loaded == 0) return false;
         std::vector<std::uint8_t> encoded(loaded);
         reader.ReadBytes(encoded);
         reader.Close();
 
         ComPtr<IWICStream> wic_stream;
-        if (FAILED(wic->CreateStream(&wic_stream)) || !wic_stream) {
-            return false;
-        }
-        if (FAILED(wic_stream->InitializeFromMemory(encoded.data(), loaded))) {
-            return false;
-        }
+        if (FAILED(wic->CreateStream(&wic_stream)) || !wic_stream) return false;
+        if (FAILED(wic_stream->InitializeFromMemory(encoded.data(), loaded))) return false;
 
         ComPtr<IWICBitmapDecoder> decoder;
         if (FAILED(wic->CreateDecoderFromStream(
@@ -96,17 +85,12 @@ bool decode_thumbnail_pbgra(const IRandomAccessStreamReference& thumb_ref,
         }
 
         ComPtr<IWICBitmapFrameDecode> frame;
-        if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
-            return false;
-        }
+        if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return false;
 
         UINT w = 0;
         UINT h = 0;
-        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) {
-            return false;
-        }
+        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) return false;
 
-        // Scale large thumbnails down smoothly to max 192x192 for fast D2D upload & color sampling
         ComPtr<IWICBitmapSource> source = frame;
         constexpr UINT kMaxDim = 192;
         if (w > kMaxDim || h > kMaxDim) {
@@ -123,9 +107,7 @@ bool decode_thumbnail_pbgra(const IRandomAccessStreamReference& thumb_ref,
         }
 
         ComPtr<IWICFormatConverter> converter;
-        if (FAILED(wic->CreateFormatConverter(&converter)) || !converter) {
-            return false;
-        }
+        if (FAILED(wic->CreateFormatConverter(&converter)) || !converter) return false;
         if (FAILED(converter->Initialize(
                 source.Get(),
                 GUID_WICPixelFormat32bppPBGRA,
@@ -152,9 +134,7 @@ bool decode_thumbnail_pbgra(const IRandomAccessStreamReference& thumb_ref,
 }
 
 std::int64_t ticks_to_seconds(std::int64_t ticks) noexcept {
-    if (ticks <= 0) {
-        return 0;
-    }
+    if (ticks <= 0) return 0;
     return ticks / 10'000'000LL;
 }
 
@@ -165,9 +145,7 @@ SmtcClient::~SmtcClient() {
 }
 
 void SmtcClient::start() {
-    if (worker_.joinable()) {
-        return;
-    }
+    if (worker_.joinable()) return;
     stop_requested_ = false;
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     worker_ = std::thread(&SmtcClient::worker_main, this);
@@ -195,10 +173,20 @@ MediaSnapshot SmtcClient::snapshot() const {
     return state_;
 }
 
-void SmtcClient::send_command(Command cmd) {
+void SmtcClient::send_command(CommandType cmd) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        commands_.push(cmd);
+        commands_.push({cmd, 0});
+    }
+    if (wake_event_) {
+        SetEvent(static_cast<HANDLE>(wake_event_));
+    }
+}
+
+void SmtcClient::seek_to(std::int64_t seconds) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        commands_.push({CommandType::SeekToSeconds, std::max<std::int64_t>(0, seconds)});
     }
     if (wake_event_) {
         SetEvent(static_cast<HANDLE>(wake_event_));
@@ -228,12 +216,10 @@ void SmtcClient::worker_main() {
     std::wstring preferred_app_id;
 
     while (true) {
-        std::vector<Command> pending_cmds;
+        std::vector<QueuedCommand> pending_cmds;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_requested_) {
-                break;
-            }
+            if (stop_requested_) break;
             while (!commands_.empty()) {
                 pending_cmds.push_back(commands_.front());
                 commands_.pop();
@@ -306,32 +292,39 @@ void SmtcClient::worker_main() {
             preferred_app_id.clear();
         }
 
-        // Execute queued transport commands
-        for (const Command cmd : pending_cmds) {
+        for (const QueuedCommand& cmd : pending_cmds) {
             bool dispatched = false;
             if (selected_idx.has_value() && *selected_idx < raw_sessions.size()) {
                 try {
                     const auto& target = raw_sessions[*selected_idx];
-                    switch (cmd) {
-                        case Command::TogglePlayPause:
+                    switch (cmd.type) {
+                        case CommandType::TogglePlayPause:
                             target.TryTogglePlayPauseAsync().get();
                             dispatched = true;
                             break;
-                        case Command::NextTrack:
+                        case CommandType::NextTrack:
                             target.TrySkipNextAsync().get();
                             dispatched = true;
                             break;
-                        case Command::PreviousTrack:
+                        case CommandType::PreviousTrack:
                             target.TrySkipPreviousAsync().get();
                             dispatched = true;
                             break;
+                        case CommandType::SeekToSeconds: {
+                            const auto timeline = target.GetTimelineProperties();
+                            const std::int64_t base_ticks = timeline ? timeline.StartTime().count() : 0;
+                            const std::int64_t target_ticks = base_ticks + cmd.value * 10'000'000LL;
+                            target.TryChangePlaybackPositionAsync(target_ticks).get();
+                            dispatched = true;
+                            break;
+                        }
                     }
                 } catch (...) {
                     dispatched = false;
                 }
             }
             if (!dispatched) {
-                send_media_key_fallback(cmd);
+                send_media_key_fallback(cmd.type);
             }
         }
 
@@ -358,6 +351,7 @@ void SmtcClient::worker_main() {
                         ticks_to_seconds(pos_t - start_t),
                         std::int64_t{0},
                         std::max(std::int64_t{0}, next_state.duration_seconds));
+                    next_state.timeline_captured_ms = GetTickCount64();
                 }
             } catch (...) {
             }

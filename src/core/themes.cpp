@@ -24,111 +24,84 @@ ColorRgb clamp_rgb(ColorRgb c) noexcept {
     };
 }
 
-ColorRgb shift_hue_accent(ColorRgb c, float degrees) noexcept {
-    const float cmax = std::max({c.r, c.g, c.b});
-    const float cmin = std::min({c.r, c.g, c.b});
-    const float delta = cmax - cmin;
-    if (delta < 1e-4f) {
-        return c;
-    }
-
-    float hue = 0.0f;
-    if (cmax == c.r) {
-        hue = std::fmod((c.g - c.b) / delta, 6.0f);
-    } else if (cmax == c.g) {
-        hue = (c.b - c.r) / delta + 2.0f;
-    } else {
-        hue = (c.r - c.g) / delta + 4.0f;
-    }
-    hue *= 60.0f;
-    if (hue < 0.0f) {
-        hue += 360.0f;
-    }
-    hue = std::fmod(hue + degrees + 360.0f, 360.0f);
-
-    const float sat = cmax > 1e-4f ? delta / cmax : 0.0f;
-    const float val = std::max(cmax, 0.72f);
-
-    const float hh = hue / 60.0f;
-    const float x = val * sat * (1.0f - std::fabs(std::fmod(hh, 2.0f) - 1.0f));
-    const float ch = val * sat;
-    const float m = val - ch;
-
-    ColorRgb out{};
-    if (hh < 1.0f) {
-        out = {ch, x, 0.0f};
-    } else if (hh < 2.0f) {
-        out = {x, ch, 0.0f};
-    } else if (hh < 3.0f) {
-        out = {0.0f, ch, x};
-    } else if (hh < 4.0f) {
-        out = {0.0f, x, ch};
-    } else if (hh < 5.0f) {
-        out = {x, 0.0f, ch};
-    } else {
-        out = {ch, 0.0f, x};
-    }
-    return clamp_rgb({out.r + m, out.g + m, out.b + m});
-}
-
 }  // namespace
 
 std::span<const VisualizerTheme> builtin_themes() noexcept {
     static const std::array<VisualizerTheme, 5> kThemes = {{
         {
-            L"Яндекс Золото",
-            hex_rgb(0x0E0F14),
-            hex_rgb(0x181A22),
+            L"Яндекс",
+            hex_rgb(0x131418),
+            hex_rgb(0x1B1D24),
+            hex_rgb(0x0E0F13),
+            hex_rgb(0x252833),
+            hex_rgb(0x2A2D38),
             hex_rgb(0xFFCC00),
-            hex_rgb(0xFF6B2B),
-            hex_rgb(0xFFE77A),
-            hex_rgb(0xF6F7FB),
-            hex_rgb(0x9BA1B4),
+            hex_rgb(0x9CA3AF),
+            hex_rgb(0xFFE066),
+            hex_rgb(0xF3F4F6),
+            hex_rgb(0x9CA3AF),
+            hex_rgb(0x6B7280),
             false,
         },
         {
-            L"Неон Кибер",
-            hex_rgb(0x090D16),
-            hex_rgb(0x12192A),
-            hex_rgb(0x00E5FF),
-            hex_rgb(0x8C52FF),
-            hex_rgb(0x9EF8FF),
-            hex_rgb(0xF2F7FF),
-            hex_rgb(0x8B9BB8),
+            L"Графит",
+            hex_rgb(0x131418),
+            hex_rgb(0x1B1D24),
+            hex_rgb(0x0E0F13),
+            hex_rgb(0x252833),
+            hex_rgb(0x2A2D38),
+            hex_rgb(0xE5E7EB),
+            hex_rgb(0x6B7280),
+            hex_rgb(0xF9FAFB),
+            hex_rgb(0xF3F4F6),
+            hex_rgb(0x9CA3AF),
+            hex_rgb(0x6B7280),
             false,
         },
         {
-            L"Закат",
-            hex_rgb(0x130B18),
-            hex_rgb(0x1F1326),
-            hex_rgb(0xFF3D77),
-            hex_rgb(0xFF9F43),
-            hex_rgb(0xFFB8CE),
-            hex_rgb(0xFFF3F7),
-            hex_rgb(0xB497AA),
+            L"Обложка",
+            hex_rgb(0x131418),
+            hex_rgb(0x1B1D24),
+            hex_rgb(0x0E0F13),
+            hex_rgb(0x252833),
+            hex_rgb(0x2A2D38),
+            hex_rgb(0xFFCC00),
+            hex_rgb(0x9CA3AF),
+            hex_rgb(0xFFE066),
+            hex_rgb(0xF3F4F6),
+            hex_rgb(0x9CA3AF),
+            hex_rgb(0x6B7280),
+            true,
+        },
+        {
+            L"Лёд",
+            hex_rgb(0x11141B),
+            hex_rgb(0x181D27),
+            hex_rgb(0x0C0F14),
+            hex_rgb(0x232A38),
+            hex_rgb(0x293244),
+            hex_rgb(0x38BDF8),
+            hex_rgb(0x64748B),
+            hex_rgb(0xBAE6FD),
+            hex_rgb(0xF1F5F9),
+            hex_rgb(0x94A3B8),
+            hex_rgb(0x64748B),
             false,
         },
         {
             L"Изумруд",
-            hex_rgb(0x08110E),
-            hex_rgb(0x101E19),
-            hex_rgb(0x00E676),
-            hex_rgb(0x00B8D4),
-            hex_rgb(0xB9F6CA),
-            hex_rgb(0xEEFFF6),
-            hex_rgb(0x87AA9B),
+            hex_rgb(0x111614),
+            hex_rgb(0x18201D),
+            hex_rgb(0x0C100E),
+            hex_rgb(0x222D29),
+            hex_rgb(0x283731),
+            hex_rgb(0x34D399),
+            hex_rgb(0x64748B),
+            hex_rgb(0xA7F3D0),
+            hex_rgb(0xECFDF5),
+            hex_rgb(0x94A3B8),
+            hex_rgb(0x64748B),
             false,
-        },
-        {
-            L"Цвет обложки",
-            hex_rgb(0x0D0E13),
-            hex_rgb(0x171922),
-            hex_rgb(0xFFCC00),
-            hex_rgb(0xFF6B2B),
-            hex_rgb(0xFFE77A),
-            hex_rgb(0xF6F7FB),
-            hex_rgb(0x9BA1B4),
-            true,
         },
     }};
     return kThemes;
@@ -136,18 +109,22 @@ std::span<const VisualizerTheme> builtin_themes() noexcept {
 
 VisualizerTheme build_adaptive_theme(ColorRgb cover_accent) noexcept {
     const ColorRgb primary = clamp_rgb(cover_accent);
-    const ColorRgb secondary = shift_hue_accent(primary, 42.0f);
+    const ColorRgb secondary = lerp_color(primary, hex_rgb(0x9CA3AF), 0.55f);
     const ColorRgb accent = lerp_color(primary, {1.0f, 1.0f, 1.0f}, 0.35f);
 
     return VisualizerTheme{
-        L"Цвет обложки",
-        lerp_color(hex_rgb(0x0C0D12), primary, 0.06f),
-        lerp_color(hex_rgb(0x161822), primary, 0.10f),
+        L"Обложка",
+        hex_rgb(0x131418),
+        hex_rgb(0x1B1D24),
+        hex_rgb(0x0E0F13),
+        hex_rgb(0x252833),
+        hex_rgb(0x2A2D38),
         primary,
         secondary,
         accent,
-        hex_rgb(0xF7F8FC),
-        hex_rgb(0x9FA6BA),
+        hex_rgb(0xF3F4F6),
+        hex_rgb(0x9CA3AF),
+        hex_rgb(0x6B7280),
         true,
     };
 }
@@ -202,8 +179,7 @@ ColorRgb extract_dominant_accent(std::span<const std::uint8_t> bgra_pixels,
                 hue += 6.0f;
             }
         }
-        const auto bin = std::min<std::size_t>(
-            11, static_cast<std::size_t>(hue * 2.0f));
+        const auto bin = std::min<std::size_t>(11, static_cast<std::size_t>(hue * 2.0f));
         const double w = static_cast<double>(sat * sat * (0.4f + 0.6f * cmax));
 
         buckets[bin].r += static_cast<double>(r) * w;

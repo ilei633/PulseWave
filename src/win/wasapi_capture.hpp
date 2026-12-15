@@ -6,11 +6,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace pulse::win {
+
+struct AudioDeviceInfo {
+    std::wstring id;
+    std::wstring name;
+    bool is_default = false;
+};
 
 class WasapiCapture {
 public:
@@ -30,8 +38,21 @@ public:
     bool is_capturing() const noexcept {
         return capturing_.load(std::memory_order_acquire);
     }
+
     std::wstring device_name() const;
     std::wstring last_error() const;
+    std::vector<AudioDeviceInfo> output_devices() const;
+    std::wstring selected_device_id() const;
+    void select_device(std::wstring device_id);
+
+    float master_volume() const noexcept {
+        return master_volume_.load(std::memory_order_acquire);
+    }
+    bool is_muted() const noexcept {
+        return muted_.load(std::memory_order_acquire);
+    }
+    void set_master_volume(float scalar);
+    void toggle_mute();
 
     void notify_default_device_changed() noexcept {
         device_dirty_.store(true, std::memory_order_release);
@@ -41,18 +62,27 @@ private:
     void capture_thread_main();
     void set_device_name(std::wstring name);
     void set_last_error(std::wstring err);
+    void refresh_device_list(void* enumerator_ptr);
 
     pulse::core::SpscRingBuffer<float, 32768> ring_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> device_dirty_{false};
     std::atomic<bool> capturing_{false};
     std::atomic<std::uint32_t> sample_rate_{48000};
+    std::atomic<float> master_volume_{0.75f};
+    std::atomic<bool> muted_{false};
+
     void* stop_event_ = nullptr;
     std::thread worker_;
 
     mutable std::mutex meta_mutex_;
     std::wstring device_name_;
     std::wstring last_error_;
+    std::wstring selected_device_id_;
+    std::vector<AudioDeviceInfo> devices_;
+    std::optional<float> pending_volume_;
+    bool pending_mute_toggle_ = false;
+    std::uint64_t last_local_vol_change_ms_ = 0;
 };
 
 }  // namespace pulse::win

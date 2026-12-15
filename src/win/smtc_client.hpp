@@ -20,6 +20,7 @@ struct MediaSnapshot {
     bool is_playing = false;
     std::int64_t position_seconds = 0;
     std::int64_t duration_seconds = 0;
+    std::uint64_t timeline_captured_ms = 0;
 
     std::uint64_t thumbnail_revision = 0;
     std::uint32_t thumbnail_width = 0;
@@ -31,10 +32,16 @@ struct MediaSnapshot {
 
 class SmtcClient {
 public:
-    enum class Command {
+    enum class CommandType {
         TogglePlayPause,
         NextTrack,
         PreviousTrack,
+        SeekToSeconds,
+    };
+
+    struct QueuedCommand {
+        CommandType type = CommandType::TogglePlayPause;
+        std::int64_t value = 0;
     };
 
     SmtcClient() = default;
@@ -47,7 +54,8 @@ public:
     void stop();
 
     MediaSnapshot snapshot() const;
-    void send_command(Command cmd);
+    void send_command(CommandType cmd);
+    void seek_to(std::int64_t seconds);
 
 private:
     void worker_main();
@@ -58,7 +66,7 @@ private:
 
     mutable std::mutex mutex_;
     MediaSnapshot state_;
-    std::queue<Command> commands_;
+    std::queue<QueuedCommand> commands_;
 };
 
 }  // namespace pulse::win
