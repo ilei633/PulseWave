@@ -53,6 +53,8 @@ private:
     void on_render();
     void rebuild_layout();
     void switch_layout_mode(pulse::core::LayoutMode next_mode);
+    void update_tile_anchor_from_screen();
+    void apply_window_opacity();
     void set_always_on_top(bool enabled);
     void toggle_visibility();
     void cycle_mode();
@@ -73,11 +75,11 @@ private:
     void draw_radial_orb(const D2D1_RECT_F& area);
     void draw_mirror_spectrum(const D2D1_RECT_F& area);
     void draw_footer_controls();
-    void draw_slim_dock(const MediaSnapshot& snap);
+    void draw_mini_tile(const MediaSnapshot& snap);
     void draw_settings_popover();
     void draw_device_popover();
     void draw_control_icon(pulse::core::ControlId id, const pulse::core::UiRect& r,
-                           bool hovered, bool is_playing);
+                           bool hovered, bool is_playing, float alpha = 1.0f);
 
     D2D1_COLOR_F to_d2d(pulse::core::ColorRgb c, float alpha = 1.0f) const noexcept;
     D2D1_RECT_F to_rect(const pulse::core::UiRect& r) const noexcept;
@@ -120,6 +122,20 @@ private:
 
     float studio_width_dip_ = 520.0f;
     float studio_height_dip_ = 296.0f;
+    float restore_studio_w_dip_ = 520.0f;
+    float restore_studio_h_dip_ = 296.0f;
+    bool resizing_now_ = false;
+
+    // Animations
+    float window_alpha_ = 0.0f;
+    BYTE applied_alpha_byte_ = 0;
+    float popover_alpha_ = 0.0f;
+    float tile_expand_t_ = 0.0f;
+    bool tile_hover_want_ = false;
+    float tile_leave_timer_ = 0.0f;
+    bool tile_anchor_right_ = false;
+    int tile_anchor_x_px_ = 0;
+
     pulse::core::StudioLayout layout_{};
     std::vector<AudioDeviceInfo> cached_devices_;
 

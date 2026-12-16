@@ -100,14 +100,14 @@ void draw_line(float x0, float y0, float x1, float y1, float width = 1.4f) {
 }
 
 void draw_icon_gl(ControlId id, UiRect r, const pulse::core::VisualizerTheme& th,
-                  bool hovered, bool is_playing, bool pinned, bool muted, LayoutMode lm) {
+                  bool hovered, bool is_playing, bool pinned, bool muted, LayoutMode lm, float alpha = 1.0f) {
     const float cx = r.x + r.w * 0.5f;
     const float cy = r.y + r.h * 0.5f;
     const ColorRgb fg = hovered ? th.text_primary : th.text_secondary;
 
     switch (id) {
         case ControlId::PinTop:
-            set_gl_color(pinned ? th.primary : fg);
+            set_gl_color(pinned ? th.primary : fg, alpha);
             draw_line(cx - 4.0f, cy - 5.0f, cx + 4.0f, cy - 5.0f);
             draw_line(cx - 2.5f, cy - 5.0f, cx - 3.5f, cy + 1.0f);
             draw_line(cx + 2.5f, cy - 5.0f, cx + 3.5f, cy + 1.0f);
@@ -115,13 +115,16 @@ void draw_icon_gl(ControlId id, UiRect r, const pulse::core::VisualizerTheme& th
             draw_line(cx, cy + 1.0f, cx, cy + 6.0f);
             break;
         case ControlId::ToggleDock:
-            set_gl_color(fg);
+            set_gl_color(fg, alpha);
             draw_rounded_rect({cx - 5.5f, cy - 4.5f, 11.0f, 9.0f}, 2.0f, false);
-            draw_line(cx - 5.5f, lm == LayoutMode::SlimDock ? cy - 1.5f : cy + 1.5f,
-                      cx + 5.5f, lm == LayoutMode::SlimDock ? cy - 1.5f : cy + 1.5f);
+            if (lm == LayoutMode::MiniTile) {
+                draw_circle(cx, cy, 2.0f, true);
+            } else {
+                draw_rounded_rect({cx - 3.5f, cy - 2.5f, 4.0f, 5.0f}, 1.0f, true);
+            }
             break;
         case ControlId::ToggleSettings:
-            set_gl_color(hovered ? th.primary : fg);
+            set_gl_color(hovered ? th.primary : fg, alpha);
             draw_circle(cx, cy, 3.2f, false);
             for (int i = 0; i < 6; ++i) {
                 const float a = static_cast<float>(i) * (kTwoPi / 6.0f);
@@ -130,16 +133,16 @@ void draw_icon_gl(ControlId id, UiRect r, const pulse::core::VisualizerTheme& th
             }
             break;
         case ControlId::Minimize:
-            set_gl_color(fg);
+            set_gl_color(fg, alpha);
             draw_line(cx - 4.5f, cy + 2.5f, cx + 4.5f, cy + 2.5f);
             break;
         case ControlId::Close:
-            set_gl_color(hovered ? ColorRgb{0.97f, 0.44f, 0.44f} : fg);
+            set_gl_color(hovered ? ColorRgb{0.97f, 0.44f, 0.44f} : fg, alpha);
             draw_line(cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.6f);
             draw_line(cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.6f);
             break;
         case ControlId::PlayPause:
-            set_gl_color(th.background);
+            set_gl_color(th.background, alpha);
             if (is_playing) {
                 draw_rounded_rect({cx - 4.5f, cy - 5.5f, 3.0f, 11.0f}, 1.0f, true);
                 draw_rounded_rect({cx + 1.5f, cy - 5.5f, 3.0f, 11.0f}, 1.0f, true);
@@ -152,7 +155,7 @@ void draw_icon_gl(ControlId id, UiRect r, const pulse::core::VisualizerTheme& th
             }
             break;
         case ControlId::PrevTrack:
-            set_gl_color(fg);
+            set_gl_color(fg, alpha);
             draw_rounded_rect({cx - 5.5f, cy - 4.8f, 1.8f, 9.6f}, 0.5f, true);
             glBegin(GL_TRIANGLES);
             glVertex2f(cx + 5.0f, cy - 4.8f);
@@ -161,7 +164,7 @@ void draw_icon_gl(ControlId id, UiRect r, const pulse::core::VisualizerTheme& th
             glEnd();
             break;
         case ControlId::NextTrack:
-            set_gl_color(fg);
+            set_gl_color(fg, alpha);
             draw_rounded_rect({cx + 3.7f, cy - 4.8f, 1.8f, 9.6f}, 0.5f, true);
             glBegin(GL_TRIANGLES);
             glVertex2f(cx - 5.0f, cy - 4.8f);
@@ -170,7 +173,7 @@ void draw_icon_gl(ControlId id, UiRect r, const pulse::core::VisualizerTheme& th
             glEnd();
             break;
         case ControlId::MuteToggle:
-            set_gl_color(muted ? ColorRgb{0.95f, 0.45f, 0.45f} : fg);
+            set_gl_color(muted ? ColorRgb{0.95f, 0.45f, 0.45f} : fg, alpha);
             glBegin(GL_POLYGON);
             glVertex2f(cx - 6.0f, cy - 2.2f);
             glVertex2f(cx - 3.0f, cy - 2.2f);
@@ -210,8 +213,8 @@ TTF_Font* open_system_font(int pt_size) {
     return nullptr;
 }
 
-void draw_text_gl(TTF_Font* font, const std::wstring& text, UiRect box, ColorRgb col, bool centered = false) {
-    if (!font || text.empty() || box.w <= 4.0f) return;
+void draw_text_gl(TTF_Font* font, const std::wstring& text, UiRect box, ColorRgb col, bool centered = false, float alpha = 1.0f) {
+    if (!font || text.empty() || box.w <= 4.0f || alpha <= 0.02f) return;
     const std::string utf8 = wide_to_utf8(text);
     SDL_Color c{
         static_cast<Uint8>(std::clamp(col.r * 255.0f, 0.0f, 255.0f)),
@@ -239,7 +242,7 @@ void draw_text_gl(TTF_Font* font, const std::wstring& text, UiRect box, ColorRgb
     const float u1 = draw_w / static_cast<float>(std::max(1, rgba->w));
 
     glEnable(GL_TEXTURE_2D);
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glColor4f(1.0f, 1.0f, 1.0f, alpha);
     glBegin(GL_QUADS);
     glTexCoord2f(0.0f, 0.0f); glVertex2f(x0, y0);
     glTexCoord2f(u1, 0.0f);   glVertex2f(x0 + draw_w, y0);
@@ -308,7 +311,9 @@ void SdlGlWindow::handle_click(ControlId id) {
         case ControlId::ToggleDock:
             settings_open_ = false;
             device_menu_open_ = false;
-            layout_mode_ = (layout_mode_ == LayoutMode::StudioCard) ? LayoutMode::SlimDock : LayoutMode::StudioCard;
+            layout_mode_ = (layout_mode_ == LayoutMode::StudioCard) ? LayoutMode::MiniTile : LayoutMode::StudioCard;
+            tile_expand_t_ = 0.0f;
+            tile_hover_want_ = false;
             break;
         case ControlId::Theme0: theme_index_ = 0; break;
         case ControlId::Theme1: theme_index_ = 1; break;
@@ -346,14 +351,37 @@ int SdlGlWindow::run() {
         SDL_Quit();
         return 1;
     }
-    SDL_SetWindowMinimumSize(win, 460, 250);
+    SDL_SetWindowMinimumSize(win, 350, 185);
+    SDL_SetWindowOpacity(win, 0.0f);
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
     SDL_GL_SetSwapInterval(1);
     cached_devices_ = capture_.output_devices();
 
     auto last_t = std::chrono::steady_clock::now();
     bool running = true;
+    bool mouse_inside = false;
     ControlId hovered = ControlId::None;
+
+    auto switch_mode_resize = [&](LayoutMode target_mode) {
+        layout_mode_ = target_mode;
+        settings_open_ = false;
+        device_menu_open_ = false;
+        tile_expand_t_ = 0.0f;
+        tile_hover_want_ = false;
+        if (layout_mode_ == LayoutMode::MiniTile) {
+            SDL_SetWindowMinimumSize(
+                win,
+                static_cast<int>(pulse::core::kMiniTileCollapsedWidth),
+                static_cast<int>(pulse::core::kMiniTileHeight));
+            SDL_SetWindowSize(
+                win,
+                static_cast<int>(pulse::core::kMiniTileCollapsedWidth),
+                static_cast<int>(pulse::core::kMiniTileHeight));
+        } else {
+            SDL_SetWindowMinimumSize(win, 350, 185);
+            SDL_SetWindowSize(win, static_cast<int>(restore_w_), static_cast<int>(restore_h_));
+        }
+    };
 
     while (running) {
         const auto now_t = std::chrono::steady_clock::now();
@@ -362,20 +390,59 @@ int SdlGlWindow::run() {
         last_t = now_t;
         elapsed_ += dt;
 
+        if (window_alpha_ < 1.0f) {
+            window_alpha_ = pulse::core::step_smooth_value(window_alpha_, 1.0f, dt, 8.5f);
+            SDL_SetWindowOpacity(win, pulse::core::ease_out_cubic(window_alpha_));
+        }
+
         int win_w = 520, win_h = 296;
         SDL_GetWindowSize(win, &win_w, &win_h);
         if (layout_mode_ == LayoutMode::StudioCard) {
             studio_w_ = static_cast<float>(win_w);
             studio_h_ = static_cast<float>(win_h);
+            if (!pulse::core::should_collapse_to_mini_tile(studio_w_, studio_h_)) {
+                restore_w_ = studio_w_;
+                restore_h_ = studio_h_;
+            } else if ((SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT)) == 0) {
+                switch_mode_resize(LayoutMode::MiniTile);
+            }
+        } else {
+            if (mouse_inside || dragging_seek_ || dragging_volume_) {
+                tile_hover_want_ = true;
+                tile_leave_timer_ = 0.0f;
+            } else {
+                tile_leave_timer_ += dt;
+                if (tile_leave_timer_ >= 0.28f) {
+                    tile_hover_want_ = false;
+                }
+            }
+            const float next_t = pulse::core::step_smooth_value(
+                tile_expand_t_, tile_hover_want_ ? 1.0f : 0.0f, dt, tile_hover_want_ ? 14.0f : 11.0f);
+            if (std::fabs(next_t - tile_expand_t_) > 1e-4f) {
+                tile_expand_t_ = next_t;
+                const float eased = pulse::core::ease_out_cubic(tile_expand_t_);
+                const int target_w = static_cast<int>(std::lround(
+                    pulse::core::kMiniTileCollapsedWidth +
+                    (pulse::core::kMiniTileExpandedWidth - pulse::core::kMiniTileCollapsedWidth) * eased));
+                SDL_SetWindowSize(win, target_w, static_cast<int>(pulse::core::kMiniTileHeight));
+                win_w = target_w;
+                win_h = static_cast<int>(pulse::core::kMiniTileHeight);
+            }
         }
+
+        const float eased_t = pulse::core::ease_out_cubic(tile_expand_t_);
         layout_ = pulse::core::compute_studio_layout(
             static_cast<float>(win_w), static_cast<float>(win_h),
-            layout_mode_, settings_open_, device_menu_open_, cached_devices_.size());
+            layout_mode_, settings_open_, device_menu_open_, cached_devices_.size(), eased_t, false);
 
         SDL_Event ev{};
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) running = false;
-            else if (ev.type == SDL_MOUSEMOTION) {
+            else if (ev.type == SDL_WINDOWEVENT) {
+                if (ev.window.event == SDL_WINDOWEVENT_ENTER) mouse_inside = true;
+                else if (ev.window.event == SDL_WINDOWEVENT_LEAVE) mouse_inside = false;
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                mouse_inside = true;
                 const float mx = static_cast<float>(ev.motion.x);
                 const float my = static_cast<float>(ev.motion.y);
                 if (dragging_seek_) seek_preview_ratio_ = pulse::core::slider_ratio_from_x(layout_.seek_bar, mx);
@@ -398,17 +465,10 @@ int SdlGlWindow::run() {
                 } else if (hit == ControlId::PinTop) {
                     always_on_top_ = !always_on_top_;
                     SDL_SetWindowAlwaysOnTop(win, always_on_top_ ? SDL_TRUE : SDL_FALSE);
+                } else if (hit == ControlId::ToggleDock) {
+                    switch_mode_resize(layout_mode_ == LayoutMode::StudioCard ? LayoutMode::MiniTile : LayoutMode::StudioCard);
                 } else if (hit != ControlId::None) {
                     handle_click(hit);
-                    if (hit == ControlId::ToggleDock) {
-                        if (layout_mode_ == LayoutMode::SlimDock) {
-                            SDL_SetWindowMinimumSize(win, 440, 68);
-                            SDL_SetWindowSize(win, 520, 68);
-                        } else {
-                            SDL_SetWindowMinimumSize(win, 460, 250);
-                            SDL_SetWindowSize(win, static_cast<int>(studio_w_), static_cast<int>(studio_h_));
-                        }
-                    }
                 } else {
                     settings_open_ = false;
                     device_menu_open_ = false;
@@ -433,14 +493,7 @@ int SdlGlWindow::run() {
                     case SDLK_4: mode_ = VisualizerMode::MirrorSpectrum; break;
                     case SDLK_t: theme_index_ = (theme_index_ + 1) % pulse::core::builtin_themes().size(); break;
                     case SDLK_c:
-                        layout_mode_ = (layout_mode_ == LayoutMode::StudioCard) ? LayoutMode::SlimDock : LayoutMode::StudioCard;
-                        if (layout_mode_ == LayoutMode::SlimDock) {
-                            SDL_SetWindowMinimumSize(win, 440, 68);
-                            SDL_SetWindowSize(win, 520, 68);
-                        } else {
-                            SDL_SetWindowMinimumSize(win, 460, 250);
-                            SDL_SetWindowSize(win, static_cast<int>(studio_w_), static_cast<int>(studio_h_));
-                        }
+                        switch_mode_resize(layout_mode_ == LayoutMode::StudioCard ? LayoutMode::MiniTile : LayoutMode::StudioCard);
                         break;
                     case SDLK_SPACE: media_.send_command(UnixMediaClient::CommandType::TogglePlayPause); break;
                     case SDLK_LEFT: media_.send_command(UnixMediaClient::CommandType::PreviousTrack); break;
@@ -491,39 +544,58 @@ int SdlGlWindow::run() {
         const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
         const auto fmt = pulse::core::format_track_display(snap.title, snap.artist, snap.album, snap.app_id);
 
-        if (layout_mode_ == LayoutMode::SlimDock) {
+        if (layout_mode_ == LayoutMode::MiniTile) {
             set_gl_color(active_theme_.surface);
-            draw_rounded_rect(layout_.album_art, 8.0f, true);
+            draw_rounded_rect(layout_.album_art, 10.0f, true);
             set_gl_color(active_theme_.primary);
-            draw_circle(layout_.album_art.x + 22.0f, layout_.album_art.y + 22.0f, 5.0f, true);
-
-            constexpr std::size_t kMicro = 10;
-            const float slot = layout_.micro_spectrum.w / static_cast<float>(kMicro);
-            for (std::size_t i = 0; i < kMicro && !bands.empty(); ++i) {
-                const float val = std::clamp(bands[(i * bands.size()) / kMicro], 0.08f, 1.0f);
-                const float bh = std::max(3.0f, val * layout_.micro_spectrum.h);
-                set_gl_color(active_theme_.primary, live ? 0.90f : 0.35f);
-                draw_rounded_rect({layout_.micro_spectrum.x + i * slot + 1.5f, layout_.micro_spectrum.bottom() - bh, slot - 3.0f, bh}, 2.0f, true);
-            }
-
-            for (const auto& box : layout_.hit_boxes) {
-                const bool hov = (hovered == box.id);
-                if (box.id == ControlId::PlayPause) {
-                    set_gl_color(active_theme_.text_primary);
-                    draw_circle(box.rect.x + box.rect.w * 0.5f, box.rect.y + box.rect.h * 0.5f, box.rect.w * 0.5f, true);
-                } else if (hov) {
-                    set_gl_color(active_theme_.control);
-                    draw_rounded_rect(box.rect, 7.0f, true);
-                }
-                draw_icon_gl(box.id, box.rect, active_theme_, hov, snap.is_playing, always_on_top_, capture_.is_muted(), layout_mode_);
-            }
+            draw_circle(layout_.album_art.x + layout_.album_art.w * 0.5f, layout_.album_art.y + layout_.album_art.h * 0.5f, 8.5f, true);
+            set_gl_color(active_theme_.border);
+            draw_rounded_rect(layout_.album_art, 10.0f, false);
 
 #if defined(PULSE_HAS_SDL2_TTF)
-            draw_text_gl(font_title, fmt.primary, layout_.title_rect, active_theme_.text_primary);
-            draw_text_gl(font_sub, fmt.secondary, layout_.artist_rect, active_theme_.text_secondary);
+            const float tile_title_alpha = 1.0f - layout_.drawer_alpha;
+            draw_text_gl(font_cap, fmt.primary,
+                         {layout_.tile_card.x + 8.0f, layout_.album_art.bottom() + 4.0f, layout_.tile_card.w - 16.0f, 18.0f},
+                         active_theme_.text_primary, true, tile_title_alpha);
 #endif
+            const float da = layout_.drawer_alpha;
+            if (da > 0.02f) {
+                const float sy = layout_.seek_bar.y + layout_.seek_bar.h * 0.5f;
+                set_gl_color(active_theme_.control, da);
+                draw_rounded_rect({layout_.seek_bar.x, sy - 2.0f, layout_.seek_bar.w, 4.0f}, 2.0f, true);
+                const float sfrac = (snap.duration_seconds > 0)
+                    ? std::clamp(static_cast<float>(snap.position_seconds) / static_cast<float>(snap.duration_seconds), 0.0f, 1.0f)
+                    : 0.0f;
+                if (sfrac > 0.0f) {
+                    set_gl_color(active_theme_.primary, da);
+                    draw_rounded_rect({layout_.seek_bar.x, sy - 2.0f, layout_.seek_bar.w * sfrac, 4.0f}, 2.0f, true);
+                }
+
+                const float vy = layout_.volume_bar.y + layout_.volume_bar.h * 0.5f;
+                set_gl_color(active_theme_.control, da);
+                draw_rounded_rect({layout_.volume_bar.x, vy - 2.0f, layout_.volume_bar.w, 4.0f}, 2.0f, true);
+                const float vol = capture_.is_muted() ? 0.0f : capture_.master_volume();
+                set_gl_color(active_theme_.text_primary, da);
+                draw_rounded_rect({layout_.volume_bar.x, vy - 2.0f, layout_.volume_bar.w * vol, 4.0f}, 2.0f, true);
+
+                for (const auto& box : layout_.hit_boxes) {
+                    if (box.id == ControlId::SeekBar || box.id == ControlId::VolumeBar) continue;
+                    const bool hov = (hovered == box.id);
+                    if (box.id == ControlId::PlayPause) {
+                        set_gl_color(active_theme_.text_primary, da);
+                        draw_circle(box.rect.x + box.rect.w * 0.5f, box.rect.y + box.rect.h * 0.5f, box.rect.w * 0.5f, true);
+                    } else if (hov) {
+                        set_gl_color(active_theme_.control, da);
+                        draw_rounded_rect(box.rect, 7.0f, true);
+                    }
+                    draw_icon_gl(box.id, box.rect, active_theme_, hov, snap.is_playing, always_on_top_, capture_.is_muted(), layout_mode_, da);
+                }
+#if defined(PULSE_HAS_SDL2_TTF)
+                draw_text_gl(font_title, fmt.primary, layout_.title_rect, active_theme_.text_primary, false, da);
+                draw_text_gl(font_sub, fmt.secondary, layout_.artist_rect, active_theme_.text_secondary, false, da);
+#endif
+            }
         } else {
-            // Top Chrome pills
             set_gl_color(active_theme_.surface);
             draw_rounded_rect(layout_.source_badge, 7.0f, true);
             draw_rounded_rect(layout_.device_pill, 7.0f, true);
@@ -531,7 +603,6 @@ int SdlGlWindow::run() {
             draw_rounded_rect(layout_.source_badge, 7.0f, false);
             draw_rounded_rect(layout_.device_pill, 7.0f, false);
 
-            // Album Art
             set_gl_color(active_theme_.surface);
             draw_rounded_rect(layout_.album_art, 10.0f, true);
             set_gl_color(active_theme_.primary);
@@ -539,7 +610,6 @@ int SdlGlWindow::run() {
             set_gl_color(active_theme_.border);
             draw_rounded_rect(layout_.album_art, 10.0f, false);
 
-            // Seekbar
             const float sy = layout_.seek_bar.y + layout_.seek_bar.h * 0.5f;
             set_gl_color(active_theme_.control);
             draw_rounded_rect({layout_.seek_bar.x, sy - 2.0f, layout_.seek_bar.w, 4.0f}, 2.0f, true);
@@ -553,7 +623,6 @@ int SdlGlWindow::run() {
                 draw_rounded_rect({layout_.seek_bar.x, sy - 2.0f, layout_.seek_bar.w * sfrac, 4.0f}, 2.0f, true);
             }
 
-            // Visualizer Canvas
             set_gl_color(active_theme_.canvas);
             draw_rounded_rect(layout_.visualizer_canvas, 10.0f, true);
             set_gl_color(active_theme_.border);
@@ -613,13 +682,11 @@ int SdlGlWindow::run() {
                 }
             }
 
-            // Segmented Mode Strip
             set_gl_color(active_theme_.canvas);
             draw_rounded_rect(layout_.mode_group_rect, 8.0f, true);
             set_gl_color(active_theme_.border);
             draw_rounded_rect(layout_.mode_group_rect, 8.0f, false);
 
-            // Volume Bar
             const float vy = layout_.volume_bar.y + layout_.volume_bar.h * 0.5f;
             set_gl_color(active_theme_.control);
             draw_rounded_rect({layout_.volume_bar.x, vy - 2.0f, layout_.volume_bar.w, 4.0f}, 2.0f, true);
@@ -628,7 +695,6 @@ int SdlGlWindow::run() {
             draw_rounded_rect({layout_.volume_bar.x, vy - 2.0f, layout_.volume_bar.w * vol, 4.0f}, 2.0f, true);
             draw_circle(layout_.volume_bar.x + layout_.volume_bar.w * vol, vy, 4.5f, true);
 
-            // Buttons & Mode Tabs
             const std::array<std::pair<ControlId, std::wstring>, 4> tab_names{{
                 {ControlId::ModeSpectrum, L"Спектр"},
                 {ControlId::ModeWave, L"Волна"},

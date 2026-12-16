@@ -42,16 +42,65 @@ PULSE_TEST("studio_card_layout_has_no_overlaps_and_clean_bounds") {
         static_cast<int>(pulse::core::ControlId::PlayPause));
 }
 
-PULSE_TEST("slim_dock_layout_fits_compact_strip_and_micro_spectrum") {
-    const auto dock = pulse::core::compute_studio_layout(
-        520.0f, 68.0f, pulse::core::LayoutMode::SlimDock, false, false, 1);
+PULSE_TEST("mini_tile_collapsed_is_square_with_cover_and_bottom_title") {
+    const auto tile = pulse::core::compute_studio_layout(
+        pulse::core::kMiniTileCollapsedWidth,
+        pulse::core::kMiniTileHeight,
+        pulse::core::LayoutMode::MiniTile,
+        false, false, 1, 0.0f, false);
 
-    PULSE_EXPECT_TRUE(dock.album_art.bottom() <= 68.0f);
-    PULSE_EXPECT_TRUE(dock.micro_spectrum.w >= 64.0f);
-    PULSE_EXPECT_TRUE(!rects_overlap(dock.title_rect, dock.micro_spectrum));
-    const auto* prev = find_control(dock, pulse::core::ControlId::PrevTrack);
-    PULSE_EXPECT_TRUE(prev != nullptr);
-    PULSE_EXPECT_TRUE(!rects_overlap(dock.micro_spectrum, prev->rect));
+    PULSE_EXPECT_NEAR(tile.drawer_alpha, 0.0f, 1e-5);
+    PULSE_EXPECT_TRUE(tile.album_art.w >= 84.0f);
+    PULSE_EXPECT_NEAR(tile.album_art.w, tile.album_art.h, 1e-4);
+    PULSE_EXPECT_TRUE(tile.title_rect.y >= tile.album_art.bottom());
+    PULSE_EXPECT_TRUE(tile.title_rect.bottom() <= tile.height);
+    PULSE_EXPECT_TRUE(tile.hit_boxes.empty());
+}
+
+PULSE_TEST("mini_tile_expanded_drawer_reveals_controls_without_overlap") {
+    // Expand rightwards (tile stays on left, drawer opens on right)
+    const auto exp_right = pulse::core::compute_studio_layout(
+        pulse::core::kMiniTileExpandedWidth,
+        pulse::core::kMiniTileHeight,
+        pulse::core::LayoutMode::MiniTile,
+        false, false, 1, 1.0f, false);
+
+    PULSE_EXPECT_NEAR(exp_right.drawer_alpha, 1.0f, 1e-5);
+    PULSE_EXPECT_TRUE(exp_right.album_art.x < 30.0f);
+    PULSE_EXPECT_TRUE(exp_right.seek_bar.x > exp_right.tile_card.right());
+    PULSE_EXPECT_TRUE(exp_right.volume_bar.w >= 56.0f);
+
+    const auto* play = find_control(exp_right, pulse::core::ControlId::PlayPause);
+    const auto* mute = find_control(exp_right, pulse::core::ControlId::MuteToggle);
+    const auto* expand = find_control(exp_right, pulse::core::ControlId::ToggleDock);
+    PULSE_EXPECT_TRUE(play != nullptr && mute != nullptr && expand != nullptr);
+    PULSE_EXPECT_TRUE(!rects_overlap(play->rect, exp_right.volume_bar));
+    PULSE_EXPECT_TRUE(!rects_overlap(exp_right.seek_bar, exp_right.artist_rect));
+    PULSE_EXPECT_TRUE(!rects_overlap(exp_right.micro_spectrum, mute->rect));
+
+    // Expand leftwards when anchored near right screen edge (cover stays on right!)
+    const auto exp_left = pulse::core::compute_studio_layout(
+        pulse::core::kMiniTileExpandedWidth,
+        pulse::core::kMiniTileHeight,
+        pulse::core::LayoutMode::MiniTile,
+        false, false, 1, 1.0f, true);
+
+    PULSE_EXPECT_TRUE(exp_left.album_art.x > 300.0f);
+    PULSE_EXPECT_TRUE(exp_left.seek_bar.right() < exp_left.tile_card.x);
+    PULSE_EXPECT_TRUE(!rects_overlap(exp_left.seek_bar, exp_left.tile_card));
+}
+
+PULSE_TEST("animation_easing_and_resize_collapse_thresholds") {
+    PULSE_EXPECT_NEAR(pulse::core::ease_out_cubic(0.0f), 0.0f, 1e-5);
+    PULSE_EXPECT_NEAR(pulse::core::ease_out_cubic(1.0f), 1.0f, 1e-5);
+    PULSE_EXPECT_TRUE(pulse::core::ease_out_cubic(0.5f) > 0.8f);
+
+    const float stepped = pulse::core::step_smooth_value(0.0f, 1.0f, 0.016f, 12.0f);
+    PULSE_EXPECT_TRUE(stepped > 0.05f && stepped < 1.0f);
+
+    PULSE_EXPECT_TRUE(pulse::core::should_collapse_to_mini_tile(360.0f, 296.0f));
+    PULSE_EXPECT_TRUE(pulse::core::should_collapse_to_mini_tile(520.0f, 185.0f));
+    PULSE_EXPECT_TRUE(!pulse::core::should_collapse_to_mini_tile(480.0f, 270.0f));
 }
 
 PULSE_TEST("popover_captures_clicks_above_underlying_controls_and_slider_math") {

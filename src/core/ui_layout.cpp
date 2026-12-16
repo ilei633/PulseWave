@@ -6,58 +6,115 @@
 
 namespace pulse::core {
 
+float ease_out_cubic(float t) noexcept {
+    const float c = std::clamp(t, 0.0f, 1.0f);
+    const float inv = 1.0f - c;
+    return 1.0f - inv * inv * inv;
+}
+
+float step_smooth_value(float current, float target, float dt, float speed) noexcept {
+    if (dt <= 0.0f || speed <= 0.0f) {
+        return target;
+    }
+    const float alpha = 1.0f - std::exp(-speed * dt);
+    const float next = current + (target - current) * alpha;
+    if (std::fabs(target - next) < 1e-3f) {
+        return target;
+    }
+    return next;
+}
+
+bool should_collapse_to_mini_tile(float width, float height) noexcept {
+    return width < 395.0f || height < 215.0f;
+}
+
 StudioLayout compute_studio_layout(float window_w,
                                    float window_h,
                                    LayoutMode mode,
                                    bool settings_open,
                                    bool device_menu_open,
-                                   std::size_t device_count) noexcept {
+                                   std::size_t device_count,
+                                   float expand_t,
+                                   bool anchor_right) noexcept {
     StudioLayout out;
     out.mode = mode;
+    out.anchor_right = anchor_right;
 
-    if (mode == LayoutMode::SlimDock) {
-        const float w = std::max(440.0f, window_w);
-        const float h = std::max(64.0f, window_h);
+    if (mode == LayoutMode::MiniTile) {
+        const float t = std::clamp(expand_t, 0.0f, 1.0f);
+        const float w = std::max(kMiniTileCollapsedWidth, window_w);
+        const float h = kMiniTileHeight;
         out.width = w;
         out.height = h;
 
-        const float pad = 14.0f;
-        const float art_s = 44.0f;
-        out.album_art = {pad, (h - art_s) * 0.5f, art_s, art_s};
+        const float tile_x = anchor_right ? (w - kMiniTileCollapsedWidth) : 0.0f;
+        out.tile_card = {tile_x, 0.0f, kMiniTileCollapsedWidth, h};
+        out.drawer_alpha = std::clamp((t - 0.22f) / 0.78f, 0.0f, 1.0f);
+        out.album_art = {tile_x + 13.0f, 12.0f + 8.0f * out.drawer_alpha, 92.0f, 92.0f};
 
-        // Right-side controls: [Prev] [Play] [Next] [Mute] [Expand]
-        float rx = w - pad;
-        auto push_btn = [&](ControlId id, float bw, float bh) {
-            rx -= bw;
-            out.hit_boxes.push_back({id, {rx, (h - bh) * 0.5f, bw, bh}});
-            rx -= 4.0f;
+        if (out.drawer_alpha <= 0.01f) {
+            out.title_rect = {tile_x + 10.0f, out.album_art.bottom() + 4.0f, 98.0f, 18.0f};
+            return out;
+        }
+
+        const float x0 = anchor_right ? 14.0f : (tile_x + kMiniTileCollapsedWidth + 4.0f);
+        const float x1 = anchor_right ? (tile_x - 4.0f) : (w - 14.0f);
+        const float dw = std::max(100.0f, x1 - x0);
+
+        // Top drawer row: title + artist on left, 3 compact icons on right
+        float rx = x1;
+        auto push_top_btn = [&](ControlId id) {
+            rx -= 28.0f;
+            out.hit_boxes.push_back({id, {rx, 12.0f, 28.0f, 28.0f}});
+            rx -= 2.0f;
         };
-        push_btn(ControlId::ToggleDock, 28.0f, 28.0f);
-        push_btn(ControlId::MuteToggle, 28.0f, 28.0f);
-        push_btn(ControlId::NextTrack, 28.0f, 28.0f);
-        push_btn(ControlId::PlayPause, 32.0f, 32.0f);
-        push_btn(ControlId::PrevTrack, 28.0f, 28.0f);
+        push_top_btn(ControlId::Close);
+        push_top_btn(ControlId::ToggleDock);
+        push_top_btn(ControlId::PinTop);
 
-        const float spec_w = 84.0f;
-        const float spec_h = 28.0f;
-        out.micro_spectrum = {rx - spec_w - 8.0f, (h - spec_h) * 0.5f, spec_w, spec_h};
+        const float text_w = std::max(40.0f, rx - x0 - 8.0f);
+        out.title_rect = {x0, 14.0f, text_w, 20.0f};
+        out.artist_rect = {x0, 35.0f, text_w, 18.0f};
 
-        const float text_x = out.album_art.right() + 12.0f;
-        const float text_w = std::max(60.0f, out.micro_spectrum.x - text_x - 10.0f);
-        out.title_rect = {text_x, (h - art_s) * 0.5f + 2.0f, text_w, 20.0f};
-        out.artist_rect = {text_x, out.title_rect.bottom() + 2.0f, text_w, 18.0f};
+        // Middle row: interactive Seekbar
+        constexpr float kTimeW = 34.0f;
+        out.time_cur_rect = {x0, 60.0f, kTimeW, 16.0f};
+        out.time_total_rect = {x1 - kTimeW, 60.0f, kTimeW, 16.0f};
+        out.seek_bar = {
+            out.time_cur_rect.right() + 6.0f,
+            60.0f,
+            std::max(30.0f, out.time_total_rect.x - 6.0f - (out.time_cur_rect.right() + 6.0f)),
+            16.0f,
+        };
+        out.hit_boxes.push_back({ControlId::SeekBar, out.seek_bar});
+
+        // Bottom row: Transport + Micro spectrum + Volume
+        const float bot_y = 86.0f;
+        out.hit_boxes.push_back({ControlId::PrevTrack, {x0, bot_y + 2.0f, 28.0f, 28.0f}});
+        out.hit_boxes.push_back({ControlId::PlayPause, {x0 + 32.0f, bot_y, 32.0f, 32.0f}});
+        out.hit_boxes.push_back({ControlId::NextTrack, {x0 + 68.0f, bot_y + 2.0f, 28.0f, 28.0f}});
+
+        out.volume_pct_rect = {x1 - 34.0f, bot_y + 2.0f, 34.0f, 28.0f};
+        const float vol_w = std::min(70.0f, std::max(56.0f, dw * 0.22f));
+        out.volume_bar = {out.volume_pct_rect.x - 4.0f - vol_w, bot_y + 9.0f, vol_w, 14.0f};
+        out.hit_boxes.push_back({ControlId::VolumeBar, out.volume_bar});
+        out.hit_boxes.push_back({ControlId::MuteToggle, {out.volume_bar.x - 4.0f - 26.0f, bot_y + 3.0f, 26.0f, 26.0f}});
+
+        const float spec_x = x0 + 104.0f;
+        const float spec_right = out.volume_bar.x - 36.0f;
+        out.micro_spectrum = {spec_x, bot_y + 4.0f, std::max(0.0f, spec_right - spec_x), 24.0f};
         return out;
     }
 
-    // Studio Card mode (resizable, default 520x296)
-    const float w = std::max(460.0f, window_w);
-    const float h = std::max(250.0f, window_h);
+    // Studio Card mode (resizable; defaults 520x296)
+    const float w = std::max(340.0f, window_w);
+    const float h = std::max(180.0f, window_h);
     out.width = w;
     out.height = h;
+    out.drawer_alpha = 1.0f;
 
     constexpr float kPad = 16.0f;
 
-    // 1. Overlays (added first so hit_test_layout prefers visible popovers)
     if (settings_open) {
         constexpr float kPopW = 266.0f;
         constexpr float kPopH = 228.0f;
@@ -65,7 +122,6 @@ StudioLayout compute_studio_layout(float window_w,
         const float py = 44.0f;
         out.settings_popover = {px, py, kPopW, kPopH};
 
-        // 5 theme chips across 2 rows inside popover
         const float inner_x = px + 14.0f;
         const float inner_w = kPopW - 28.0f;
         const float chip_w = (inner_w - 12.0f) / 3.0f;
@@ -83,7 +139,6 @@ StudioLayout compute_studio_layout(float window_w,
             });
         }
 
-        // 3 toggle rows inside popover
         const float toggle_y0 = py + 116.0f;
         out.hit_boxes.push_back({ControlId::PinTop, {inner_x, toggle_y0, inner_w, 26.0f}});
         out.hit_boxes.push_back({ControlId::ToggleDock, {inner_x, toggle_y0 + 30.0f, inner_w, 26.0f}});
@@ -103,7 +158,6 @@ StudioLayout compute_studio_layout(float window_w,
         }
     }
 
-    // 2. Top chrome bar (y = 12..40)
     float rx = w - kPad;
     auto push_top_icon = [&](ControlId id) {
         rx -= 28.0f;
@@ -118,11 +172,10 @@ StudioLayout compute_studio_layout(float window_w,
 
     out.source_badge = {kPad, 13.0f, 108.0f, 26.0f};
     const float dev_x = out.source_badge.right() + 8.0f;
-    const float dev_max_w = std::max(80.0f, rx - dev_x - 10.0f);
+    const float dev_max_w = std::max(60.0f, rx - dev_x - 10.0f);
     out.device_pill = {dev_x, 13.0f, std::min(190.0f, dev_max_w), 26.0f};
     out.hit_boxes.push_back({ControlId::DeviceSwitch, out.device_pill});
 
-    // 3. Player Row (y = 50..114)
     out.album_art = {kPad, 50.0f, 64.0f, 64.0f};
 
     float tx = w - kPad;
@@ -135,7 +188,7 @@ StudioLayout compute_studio_layout(float window_w,
 
     const float meta_x = out.album_art.right() + 14.0f;
     const float meta_right = tx - 14.0f;
-    const float meta_w = std::max(120.0f, meta_right - meta_x);
+    const float meta_w = std::max(80.0f, meta_right - meta_x);
     out.title_rect = {meta_x, 51.0f, meta_w, 20.0f};
     out.artist_rect = {meta_x, 73.0f, meta_w, 18.0f};
 
@@ -145,12 +198,11 @@ StudioLayout compute_studio_layout(float window_w,
     out.seek_bar = {
         out.time_cur_rect.right() + 6.0f,
         95.0f,
-        std::max(40.0f, out.time_total_rect.x - 6.0f - (out.time_cur_rect.right() + 6.0f)),
+        std::max(30.0f, out.time_total_rect.x - 6.0f - (out.time_cur_rect.right() + 6.0f)),
         16.0f,
     };
     out.hit_boxes.push_back({ControlId::SeekBar, out.seek_bar});
 
-    // 4. Footer Bar (y = h - 42 .. h - 14)
     const float foot_y = h - 42.0f;
     constexpr float kTabW = 60.0f;
     constexpr float kTabGap = 2.0f;
@@ -171,23 +223,20 @@ StudioLayout compute_studio_layout(float window_w,
         });
     }
 
-    // Volume cluster on bottom-right
     out.volume_pct_rect = {w - kPad - 34.0f, foot_y, 34.0f, 28.0f};
-    const float vol_bar_w = std::min(84.0f, std::max(54.0f, w * 0.14f));
+    const float vol_bar_w = std::min(84.0f, std::max(44.0f, w * 0.14f));
     out.volume_bar = {out.volume_pct_rect.x - 6.0f - vol_bar_w, foot_y + 7.0f, vol_bar_w, 14.0f};
     out.hit_boxes.push_back({ControlId::VolumeBar, out.volume_bar});
     out.hit_boxes.push_back({ControlId::MuteToggle, {out.volume_bar.x - 6.0f - 26.0f, foot_y + 1.0f, 26.0f, 26.0f}});
 
-    // 5. Visualizer Canvas (y = 126 .. foot_y - 12)
     const float canvas_top = 126.0f;
     const float canvas_bottom = foot_y - 12.0f;
-    out.visualizer_canvas = {kPad, canvas_top, w - kPad * 2.0f, std::max(48.0f, canvas_bottom - canvas_top)};
+    out.visualizer_canvas = {kPad, canvas_top, w - kPad * 2.0f, std::max(36.0f, canvas_bottom - canvas_top)};
 
     return out;
 }
 
 ControlId hit_test_layout(const StudioLayout& layout, float px, float py) noexcept {
-    // Popover swallows clicks inside its bounds before checking underlying controls
     if (!layout.settings_popover.empty() && layout.settings_popover.contains(px, py)) {
         for (const auto& box : layout.hit_boxes) {
             if (layout.settings_popover.contains(box.rect.x + 1.0f, box.rect.y + 1.0f) &&

@@ -8,7 +8,7 @@ namespace pulse::core {
 
 enum class LayoutMode {
     StudioCard = 0,
-    SlimDock = 1,
+    MiniTile = 1,
 };
 
 enum class ControlId {
@@ -61,7 +61,10 @@ struct StudioLayout {
     LayoutMode mode = LayoutMode::StudioCard;
     float width = 520.0f;
     float height = 296.0f;
+    float drawer_alpha = 1.0f;
+    bool anchor_right = false;
 
+    UiRect tile_card{};
     UiRect source_badge{};
     UiRect device_pill{};
     UiRect album_art{};
@@ -82,17 +85,29 @@ struct StudioLayout {
     std::vector<UiControlBox> hit_boxes;
 };
 
+constexpr float kMiniTileCollapsedWidth = 118.0f;
+constexpr float kMiniTileExpandedWidth = 436.0f;
+constexpr float kMiniTileHeight = 132.0f;
+
 StudioLayout compute_studio_layout(float window_w,
                                    float window_h,
                                    LayoutMode mode,
                                    bool settings_open,
                                    bool device_menu_open,
-                                   std::size_t device_count) noexcept;
+                                   std::size_t device_count,
+                                   float expand_t = 0.0f,
+                                   bool anchor_right = false) noexcept;
 
 ControlId hit_test_layout(const StudioLayout& layout, float px, float py) noexcept;
 
 float slider_ratio_from_x(UiRect bar, float px) noexcept;
 
 std::int64_t seek_seconds_from_x(UiRect bar, float px, std::int64_t duration_seconds) noexcept;
+
+float ease_out_cubic(float t) noexcept;
+
+float step_smooth_value(float current, float target, float dt, float speed) noexcept;
+
+bool should_collapse_to_mini_tile(float width, float height) noexcept;
 
 }  // namespace pulse::core
