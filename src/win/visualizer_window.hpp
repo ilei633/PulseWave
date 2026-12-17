@@ -120,10 +120,10 @@ private:
     bool settings_open_ = false;
     bool device_menu_open_ = false;
 
-    float studio_width_dip_ = 520.0f;
-    float studio_height_dip_ = 296.0f;
-    float restore_studio_w_dip_ = 520.0f;
-    float restore_studio_h_dip_ = 296.0f;
+    float studio_width_dip_ = 460.0f;
+    float studio_height_dip_ = 258.0f;
+    float restore_studio_w_dip_ = 460.0f;
+    float restore_studio_h_dip_ = 258.0f;
     bool resizing_now_ = false;
 
     // Animations
@@ -143,6 +143,9 @@ private:
     pulse::core::ControlId pressed_id_ = pulse::core::ControlId::None;
     bool dragging_seek_ = false;
     bool dragging_volume_ = false;
+    bool dragging_window_ = false;
+    POINT drag_start_cursor_{};
+    POINT drag_start_win_pos_{};
     float seek_preview_ratio_ = 0.0f;
     std::int64_t optimistic_seek_sec_ = -1;
     std::uint64_t optimistic_seek_ms_ = 0;

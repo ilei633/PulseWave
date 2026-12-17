@@ -351,7 +351,7 @@ int SdlGlWindow::run() {
         SDL_Quit();
         return 1;
     }
-    SDL_SetWindowMinimumSize(win, 350, 185);
+    SDL_SetWindowMinimumSize(win, 330, 175);
     SDL_SetWindowOpacity(win, 0.0f);
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
     SDL_GL_SetSwapInterval(1);
@@ -378,8 +378,8 @@ int SdlGlWindow::run() {
                 static_cast<int>(pulse::core::kMiniTileCollapsedWidth),
                 static_cast<int>(pulse::core::kMiniTileHeight));
         } else {
-            SDL_SetWindowMinimumSize(win, 350, 185);
-            SDL_SetWindowSize(win, static_cast<int>(restore_w_), static_cast<int>(restore_h_));
+            SDL_SetWindowMinimumSize(win, 330, 175);
+            SDL_SetWindowSize(win, static_cast<int>(std::max(400.0f, restore_w_)), static_cast<int>(std::max(220.0f, restore_h_)));
         }
     };
 
@@ -395,7 +395,7 @@ int SdlGlWindow::run() {
             SDL_SetWindowOpacity(win, pulse::core::ease_out_cubic(window_alpha_));
         }
 
-        int win_w = 520, win_h = 296;
+        int win_w = 460, win_h = 258;
         SDL_GetWindowSize(win, &win_w, &win_h);
         if (layout_mode_ == LayoutMode::StudioCard) {
             studio_w_ = static_cast<float>(win_w);
@@ -548,14 +548,14 @@ int SdlGlWindow::run() {
             set_gl_color(active_theme_.surface);
             draw_rounded_rect(layout_.album_art, 10.0f, true);
             set_gl_color(active_theme_.primary);
-            draw_circle(layout_.album_art.x + layout_.album_art.w * 0.5f, layout_.album_art.y + layout_.album_art.h * 0.5f, 8.5f, true);
+            draw_circle(layout_.album_art.x + layout_.album_art.w * 0.5f, layout_.album_art.y + layout_.album_art.h * 0.5f, 6.0f, true);
             set_gl_color(active_theme_.border);
             draw_rounded_rect(layout_.album_art, 10.0f, false);
 
 #if defined(PULSE_HAS_SDL2_TTF)
             const float tile_title_alpha = 1.0f - layout_.drawer_alpha;
             draw_text_gl(font_cap, fmt.primary,
-                         {layout_.tile_card.x + 8.0f, layout_.album_art.bottom() + 4.0f, layout_.tile_card.w - 16.0f, 18.0f},
+                         {layout_.tile_card.x + 6.0f, layout_.album_art.bottom() + 2.0f, layout_.tile_card.w - 12.0f, 16.0f},
                          active_theme_.text_primary, true, tile_title_alpha);
 #endif
             const float da = layout_.drawer_alpha;
@@ -606,7 +606,7 @@ int SdlGlWindow::run() {
             set_gl_color(active_theme_.surface);
             draw_rounded_rect(layout_.album_art, 10.0f, true);
             set_gl_color(active_theme_.primary);
-            draw_circle(layout_.album_art.x + 32.0f, layout_.album_art.y + 32.0f, 6.0f, true);
+            draw_circle(layout_.album_art.x + 29.0f, layout_.album_art.y + 29.0f, 6.0f, true);
             set_gl_color(active_theme_.border);
             draw_rounded_rect(layout_.album_art, 10.0f, false);
 

@@ -49,10 +49,10 @@ private:
     bool tile_hover_want_ = false;
     float tile_leave_timer_ = 0.0f;
 
-    float studio_w_ = 520.0f;
-    float studio_h_ = 296.0f;
-    float restore_w_ = 520.0f;
-    float restore_h_ = 296.0f;
+    float studio_w_ = 460.0f;
+    float studio_h_ = 258.0f;
+    float restore_w_ = 460.0f;
+    float restore_h_ = 258.0f;
     pulse::core::StudioLayout layout_{};
     std::vector<AudioDeviceInfo> cached_devices_;
     std::vector<float> drain_buf_;

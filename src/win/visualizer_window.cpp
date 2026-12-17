@@ -33,8 +33,8 @@ constexpr int kMenuNextMode = 1004;
 constexpr int kMenuNextTheme = 1005;
 constexpr int kMenuExit = 1006;
 
-constexpr float kMinDragStudioW = 350.0f;
-constexpr float kMinDragStudioH = 185.0f;
+constexpr float kMinDragStudioW = 330.0f;
+constexpr float kMinDragStudioH = 175.0f;
 constexpr float kMaxStudioWidthDip = 1100.0f;
 constexpr float kMaxStudioHeightDip = 640.0f;
 constexpr float kTwoPi = 6.283185307179586f;
@@ -349,7 +349,7 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             if (layout_mode_ == LayoutMode::StudioCard &&
                 pulse::core::should_collapse_to_mini_tile(studio_width_dip_, studio_height_dip_)) {
                 switch_layout_mode(LayoutMode::MiniTile);
-            } else if (layout_mode_ == LayoutMode::MiniTile && tile_expand_t_ <= 0.01f) {
+            } else if (layout_mode_ == LayoutMode::MiniTile) {
                 update_tile_anchor_from_screen();
             }
             return 0;
@@ -408,6 +408,37 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSEMOVE: {
+            if (dragging_window_) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                int nx = drag_start_win_pos_.x + (cur.x - drag_start_cursor_.x);
+                int ny = drag_start_win_pos_.y + (cur.y - drag_start_cursor_.y);
+                RECT wr{};
+                GetWindowRect(hwnd_, &wr);
+                const int ww = wr.right - wr.left;
+                const int wh = wr.bottom - wr.top;
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    if (layout_mode_ == LayoutMode::MiniTile) {
+                        const int collapsed_px = dip_to_px(pulse::core::kMiniTileCollapsedWidth);
+                        const int tile_off = (ww > collapsed_px + 2 && tile_anchor_right_)
+                            ? (ww - collapsed_px)
+                            : 0;
+                        const int min_nx = mi.rcWork.left - tile_off;
+                        const int max_nx = std::max<int>(min_nx, mi.rcWork.right - collapsed_px - tile_off);
+                        nx = std::clamp<int>(nx, min_nx, max_nx);
+                    } else {
+                        nx = std::clamp<int>(nx, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - ww));
+                    }
+                    ny = std::clamp<int>(ny, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - wh));
+                }
+                SetWindowPos(hwnd_, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (layout_mode_ == LayoutMode::MiniTile) {
+                    tile_anchor_x_px_ = tile_anchor_right_ ? (nx + ww) : nx;
+                }
+                return 0;
+            }
+
             const float x = px_to_dip(GET_X_LPARAM(lp));
             const float y = px_to_dip(GET_Y_LPARAM(lp));
 
@@ -490,12 +521,25 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
 
-            ReleaseCapture();
-            SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            dragging_window_ = true;
+            GetCursorPos(&drag_start_cursor_);
+            RECT win_rc{};
+            GetWindowRect(hwnd_, &win_rc);
+            drag_start_win_pos_ = {win_rc.left, win_rc.top};
+            SetCapture(hwnd_);
             return 0;
         }
 
         case WM_LBUTTONUP: {
+            if (dragging_window_) {
+                dragging_window_ = false;
+                ReleaseCapture();
+                if (layout_mode_ == LayoutMode::MiniTile) {
+                    update_tile_anchor_from_screen();
+                }
+                return 0;
+            }
+
             const float x = px_to_dip(GET_X_LPARAM(lp));
             const float y = px_to_dip(GET_Y_LPARAM(lp));
 
@@ -531,6 +575,18 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             break;
+        }
+
+        case WM_CAPTURECHANGED: {
+            const bool was_dragging = dragging_window_;
+            dragging_window_ = false;
+            dragging_seek_ = false;
+            dragging_volume_ = false;
+            pressed_id_ = ControlId::None;
+            if (was_dragging && layout_mode_ == LayoutMode::MiniTile) {
+                update_tile_anchor_from_screen();
+            }
+            return 0;
         }
 
         case WM_MOUSEWHEEL: {
@@ -680,21 +736,37 @@ void VisualizerWindow::update_tile_anchor_from_screen() {
     if (!hwnd_) return;
     RECT rc{};
     GetWindowRect(hwnd_, &rc);
+    const int collapsed_px = dip_to_px(pulse::core::kMiniTileCollapsedWidth);
+    const int expanded_px = dip_to_px(pulse::core::kMiniTileExpandedWidth);
+    const int win_w = rc.right - rc.left;
+    const bool currently_expanded = (layout_mode_ == LayoutMode::MiniTile && win_w > collapsed_px + 2);
+
+    const int tile_left = currently_expanded
+        ? (tile_anchor_right_ ? (rc.right - collapsed_px) : rc.left)
+        : rc.left;
+    const int tile_right = tile_left + collapsed_px;
+    const bool prev_anchor_right = tile_anchor_right_;
 
     MONITORINFO mi{sizeof(mi)};
-    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    const POINT tile_center{tile_left + collapsed_px / 2, (rc.top + rc.bottom) / 2};
+    HMONITOR mon = MonitorFromPoint(tile_center, MONITOR_DEFAULTTONEAREST);
     if (GetMonitorInfoW(mon, &mi)) {
-        const int expanded_px = dip_to_px(pulse::core::kMiniTileExpandedWidth);
-        if (rc.left + expanded_px > mi.rcWork.right && rc.right - expanded_px >= mi.rcWork.left) {
+        if (tile_left + expanded_px > mi.rcWork.right && tile_right - expanded_px >= mi.rcWork.left) {
             tile_anchor_right_ = true;
-            tile_anchor_x_px_ = rc.right;
+            tile_anchor_x_px_ = tile_right;
         } else {
             tile_anchor_right_ = false;
-            tile_anchor_x_px_ = rc.left;
+            tile_anchor_x_px_ = tile_left;
         }
     } else {
         tile_anchor_right_ = false;
-        tile_anchor_x_px_ = rc.left;
+        tile_anchor_x_px_ = tile_left;
+    }
+
+    if (currently_expanded && tile_anchor_right_ != prev_anchor_right) {
+        const int nx = tile_anchor_right_ ? (tile_anchor_x_px_ - win_w) : tile_anchor_x_px_;
+        SetWindowPos(hwnd_, nullptr, nx, rc.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        rebuild_layout();
     }
 }
 
@@ -730,8 +802,8 @@ void VisualizerWindow::switch_layout_mode(LayoutMode next_mode) {
         SetWindowPos(hwnd_, nullptr, rc.left, rc.top, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
         update_tile_anchor_from_screen();
     } else {
-        studio_width_dip_ = std::max(460.0f, restore_studio_w_dip_);
-        studio_height_dip_ = std::max(250.0f, restore_studio_h_dip_);
+        studio_width_dip_ = std::max(400.0f, restore_studio_w_dip_);
+        studio_height_dip_ = std::max(220.0f, restore_studio_h_dip_);
         const int w_px = dip_to_px(studio_width_dip_);
         const int h_px = dip_to_px(studio_height_dip_);
 
@@ -896,7 +968,7 @@ void VisualizerWindow::on_tick() {
     }
 
     // 2. MiniTile hover-expand animation with 280ms leave grace + monitor-edge awareness
-    if (layout_mode_ == LayoutMode::MiniTile && !hidden_to_tray_ && !resizing_now_) {
+    if (layout_mode_ == LayoutMode::MiniTile && !hidden_to_tray_ && !resizing_now_ && !dragging_window_) {
         POINT pt{};
         RECT rc{};
         GetCursorPos(&pt);
@@ -1505,11 +1577,11 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
         const float cx = 0.5f * (art_rc.left + art_rc.right);
         const float cy = 0.5f * (art_rc.top + art_rc.bottom);
         brush_->SetColor(to_d2d(active_theme_.canvas, 0.92f));
-        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 27.0f, 27.0f), brush_.Get());
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 19.0f, 19.0f), brush_.Get());
         brush_->SetColor(to_d2d(active_theme_.border, 0.85f));
-        render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 20.0f, 20.0f), brush_.Get(), 1.0f);
+        render_target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 14.0f, 14.0f), brush_.Get(), 1.0f);
         brush_->SetColor(to_d2d(active_theme_.primary, 0.95f));
-        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 8.5f, 8.5f), brush_.Get());
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.0f, 6.0f), brush_.Get());
     }
 
     brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
@@ -1519,13 +1591,13 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
     const bool live = analyzer_.is_active();
     const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
     if (!bands.empty() && live) {
-        const D2D1_RECT_F pill{art_rc.right - 25.0f, art_rc.bottom - 19.0f, art_rc.right - 5.0f, art_rc.bottom - 5.0f};
+        const D2D1_RECT_F pill{art_rc.right - 23.0f, art_rc.bottom - 18.0f, art_rc.right - 4.0f, art_rc.bottom - 4.0f};
         brush_->SetColor(to_d2d(active_theme_.background, 0.84f));
         render_target_->FillRoundedRectangle(D2D1::RoundedRect(pill, 4.0f, 4.0f), brush_.Get());
         for (int i = 0; i < 3; ++i) {
             const float val = std::clamp(bands[static_cast<std::size_t>(i * 6 + 2)], 0.25f, 1.0f);
             const float bh = 3.0f + val * 7.0f;
-            const float bx = pill.left + 4.0f + i * 4.5f;
+            const float bx = pill.left + 3.5f + i * 4.5f;
             brush_->SetColor(to_d2d(active_theme_.primary, 1.0f));
             render_target_->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(bx, pill.bottom - 3.0f - bh, bx + 2.5f, pill.bottom - 3.0f), 1.0f, 1.0f),
@@ -1540,9 +1612,9 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
     const float tile_title_alpha = 1.0f - layout_.drawer_alpha;
     if (tile_title_alpha > 0.02f && font_caption_center_) {
         const D2D1_RECT_F collapsed_title_rc{
-            layout_.tile_card.x + 8.0f,
-            art_rc.bottom + 4.0f,
-            layout_.tile_card.right() - 8.0f,
+            layout_.tile_card.x + 6.0f,
+            art_rc.bottom + 2.0f,
+            layout_.tile_card.right() - 6.0f,
             layout_.tile_card.bottom() - 4.0f,
         };
         brush_->SetColor(to_d2d(active_theme_.text_primary, tile_title_alpha));
@@ -1560,7 +1632,7 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
     // Subtle hairline separator between square tile and drawer
     const float div_x = layout_.anchor_right ? layout_.tile_card.x : layout_.tile_card.right();
     brush_->SetColor(to_d2d(active_theme_.border, 0.7f * da));
-    render_target_->DrawLine(D2D1::Point2F(div_x, 14.0f), D2D1::Point2F(div_x, layout_.height - 14.0f), brush_.Get(), 1.0f);
+    render_target_->DrawLine(D2D1::Point2F(div_x, 12.0f), D2D1::Point2F(div_x, layout_.height - 12.0f), brush_.Get(), 1.0f);
 
     if (font_title_) {
         brush_->SetColor(to_d2d(active_theme_.text_primary, da));

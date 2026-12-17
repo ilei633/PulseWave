@@ -59,8 +59,8 @@ struct UiControlBox {
 
 struct StudioLayout {
     LayoutMode mode = LayoutMode::StudioCard;
-    float width = 520.0f;
-    float height = 296.0f;
+    float width = 460.0f;
+    float height = 258.0f;
     float drawer_alpha = 1.0f;
     bool anchor_right = false;
 
@@ -85,9 +85,11 @@ struct StudioLayout {
     std::vector<UiControlBox> hit_boxes;
 };
 
-constexpr float kMiniTileCollapsedWidth = 118.0f;
-constexpr float kMiniTileExpandedWidth = 436.0f;
-constexpr float kMiniTileHeight = 132.0f;
+constexpr float kDefaultStudioWidth = 460.0f;
+constexpr float kDefaultStudioHeight = 258.0f;
+constexpr float kMiniTileCollapsedWidth = 84.0f;
+constexpr float kMiniTileExpandedWidth = 340.0f;
+constexpr float kMiniTileHeight = 94.0f;
 
 StudioLayout compute_studio_layout(float window_w,
                                    float window_h,

@@ -23,16 +23,17 @@ const pulse::core::UiControlBox* find_control(const pulse::core::StudioLayout& l
 
 PULSE_TEST("studio_card_layout_has_no_overlaps_and_clean_bounds") {
     const auto layout = pulse::core::compute_studio_layout(
-        520.0f, 296.0f, pulse::core::LayoutMode::StudioCard, false, false, 2);
+        pulse::core::kDefaultStudioWidth, pulse::core::kDefaultStudioHeight,
+        pulse::core::LayoutMode::StudioCard, false, false, 2);
 
-    PULSE_EXPECT_TRUE(layout.album_art.w >= 60.0f);
-    PULSE_EXPECT_TRUE(layout.seek_bar.w >= 140.0f);
-    PULSE_EXPECT_TRUE(layout.visualizer_canvas.w >= 460.0f);
-    PULSE_EXPECT_TRUE(layout.visualizer_canvas.h >= 90.0f);
+    PULSE_EXPECT_TRUE(layout.album_art.w >= 54.0f);
+    PULSE_EXPECT_TRUE(layout.seek_bar.w >= 120.0f);
+    PULSE_EXPECT_TRUE(layout.visualizer_canvas.w >= 400.0f);
+    PULSE_EXPECT_TRUE(layout.visualizer_canvas.h >= 80.0f);
     PULSE_EXPECT_TRUE(!rects_overlap(layout.device_pill, find_control(layout, pulse::core::ControlId::PinTop)->rect));
     PULSE_EXPECT_TRUE(!rects_overlap(layout.seek_bar, find_control(layout, pulse::core::ControlId::PrevTrack)->rect));
     PULSE_EXPECT_TRUE(!rects_overlap(layout.mode_group_rect, layout.volume_bar));
-    PULSE_EXPECT_TRUE(layout.volume_pct_rect.right() <= 510.0f);
+    PULSE_EXPECT_TRUE(layout.volume_pct_rect.right() <= pulse::core::kDefaultStudioWidth);
 
     const auto* play_box = find_control(layout, pulse::core::ControlId::PlayPause);
     PULSE_EXPECT_TRUE(play_box != nullptr);
@@ -42,7 +43,7 @@ PULSE_TEST("studio_card_layout_has_no_overlaps_and_clean_bounds") {
         static_cast<int>(pulse::core::ControlId::PlayPause));
 }
 
-PULSE_TEST("mini_tile_collapsed_is_square_with_cover_and_bottom_title") {
+PULSE_TEST("mini_tile_collapsed_is_compact_square_with_cover_and_bottom_title") {
     const auto tile = pulse::core::compute_studio_layout(
         pulse::core::kMiniTileCollapsedWidth,
         pulse::core::kMiniTileHeight,
@@ -50,7 +51,8 @@ PULSE_TEST("mini_tile_collapsed_is_square_with_cover_and_bottom_title") {
         false, false, 1, 0.0f, false);
 
     PULSE_EXPECT_NEAR(tile.drawer_alpha, 0.0f, 1e-5);
-    PULSE_EXPECT_TRUE(tile.album_art.w >= 84.0f);
+    PULSE_EXPECT_TRUE(tile.width <= 90.0f && tile.height <= 100.0f);
+    PULSE_EXPECT_TRUE(tile.album_art.w >= 60.0f);
     PULSE_EXPECT_NEAR(tile.album_art.w, tile.album_art.h, 1e-4);
     PULSE_EXPECT_TRUE(tile.title_rect.y >= tile.album_art.bottom());
     PULSE_EXPECT_TRUE(tile.title_rect.bottom() <= tile.height);
@@ -58,7 +60,6 @@ PULSE_TEST("mini_tile_collapsed_is_square_with_cover_and_bottom_title") {
 }
 
 PULSE_TEST("mini_tile_expanded_drawer_reveals_controls_without_overlap") {
-    // Expand rightwards (tile stays on left, drawer opens on right)
     const auto exp_right = pulse::core::compute_studio_layout(
         pulse::core::kMiniTileExpandedWidth,
         pulse::core::kMiniTileHeight,
@@ -66,9 +67,9 @@ PULSE_TEST("mini_tile_expanded_drawer_reveals_controls_without_overlap") {
         false, false, 1, 1.0f, false);
 
     PULSE_EXPECT_NEAR(exp_right.drawer_alpha, 1.0f, 1e-5);
-    PULSE_EXPECT_TRUE(exp_right.album_art.x < 30.0f);
+    PULSE_EXPECT_TRUE(exp_right.album_art.x < 20.0f);
     PULSE_EXPECT_TRUE(exp_right.seek_bar.x > exp_right.tile_card.right());
-    PULSE_EXPECT_TRUE(exp_right.volume_bar.w >= 56.0f);
+    PULSE_EXPECT_TRUE(exp_right.volume_bar.w >= 48.0f);
 
     const auto* play = find_control(exp_right, pulse::core::ControlId::PlayPause);
     const auto* mute = find_control(exp_right, pulse::core::ControlId::MuteToggle);
@@ -78,14 +79,13 @@ PULSE_TEST("mini_tile_expanded_drawer_reveals_controls_without_overlap") {
     PULSE_EXPECT_TRUE(!rects_overlap(exp_right.seek_bar, exp_right.artist_rect));
     PULSE_EXPECT_TRUE(!rects_overlap(exp_right.micro_spectrum, mute->rect));
 
-    // Expand leftwards when anchored near right screen edge (cover stays on right!)
     const auto exp_left = pulse::core::compute_studio_layout(
         pulse::core::kMiniTileExpandedWidth,
         pulse::core::kMiniTileHeight,
         pulse::core::LayoutMode::MiniTile,
         false, false, 1, 1.0f, true);
 
-    PULSE_EXPECT_TRUE(exp_left.album_art.x > 300.0f);
+    PULSE_EXPECT_TRUE(exp_left.album_art.x > 250.0f);
     PULSE_EXPECT_TRUE(exp_left.seek_bar.right() < exp_left.tile_card.x);
     PULSE_EXPECT_TRUE(!rects_overlap(exp_left.seek_bar, exp_left.tile_card));
 }
@@ -98,14 +98,15 @@ PULSE_TEST("animation_easing_and_resize_collapse_thresholds") {
     const float stepped = pulse::core::step_smooth_value(0.0f, 1.0f, 0.016f, 12.0f);
     PULSE_EXPECT_TRUE(stepped > 0.05f && stepped < 1.0f);
 
-    PULSE_EXPECT_TRUE(pulse::core::should_collapse_to_mini_tile(360.0f, 296.0f));
-    PULSE_EXPECT_TRUE(pulse::core::should_collapse_to_mini_tile(520.0f, 185.0f));
-    PULSE_EXPECT_TRUE(!pulse::core::should_collapse_to_mini_tile(480.0f, 270.0f));
+    PULSE_EXPECT_TRUE(pulse::core::should_collapse_to_mini_tile(360.0f, 258.0f));
+    PULSE_EXPECT_TRUE(pulse::core::should_collapse_to_mini_tile(460.0f, 185.0f));
+    PULSE_EXPECT_TRUE(!pulse::core::should_collapse_to_mini_tile(460.0f, 258.0f));
 }
 
 PULSE_TEST("popover_captures_clicks_above_underlying_controls_and_slider_math") {
     const auto layout = pulse::core::compute_studio_layout(
-        520.0f, 296.0f, pulse::core::LayoutMode::StudioCard, true, false, 2);
+        pulse::core::kDefaultStudioWidth, pulse::core::kDefaultStudioHeight,
+        pulse::core::LayoutMode::StudioCard, true, false, 2);
 
     PULSE_EXPECT_TRUE(!layout.settings_popover.empty());
     const auto* theme2 = find_control(layout, pulse::core::ControlId::Theme2);
