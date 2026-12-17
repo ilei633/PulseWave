@@ -117,15 +117,15 @@ StudioLayout compute_studio_layout(float window_w,
 
     if (settings_open) {
         constexpr float kPopW = 252.0f;
-        constexpr float kPopH = 214.0f;
+        constexpr float kPopH = 212.0f;
         const float px = std::max(kPad, w - kPad - kPopW);
-        const float py = 40.0f;
+        const float py = 36.0f;
         out.settings_popover = {px, py, kPopW, kPopH};
 
         const float inner_x = px + 12.0f;
         const float inner_w = kPopW - 24.0f;
         const float chip_w = (inner_w - 12.0f) / 3.0f;
-        const float chip_h = 22.0f;
+        const float chip_h = 20.0f;
         const std::array<ControlId, 5> theme_ids{
             ControlId::Theme0, ControlId::Theme1, ControlId::Theme2,
             ControlId::Theme3, ControlId::Theme4,
@@ -135,14 +135,15 @@ StudioLayout compute_studio_layout(float window_w,
             const float col = static_cast<float>(i % 3);
             out.hit_boxes.push_back({
                 theme_ids[i],
-                {inner_x + col * (chip_w + 6.0f), py + 28.0f + row * (chip_h + 6.0f), chip_w, chip_h},
+                {inner_x + col * (chip_w + 6.0f), py + 26.0f + row * (chip_h + 5.0f), chip_w, chip_h},
             });
         }
 
-        const float toggle_y0 = py + 106.0f;
-        out.hit_boxes.push_back({ControlId::PinTop, {inner_x, toggle_y0, inner_w, 24.0f}});
-        out.hit_boxes.push_back({ControlId::ToggleDock, {inner_x, toggle_y0 + 28.0f, inner_w, 24.0f}});
-        out.hit_boxes.push_back({ControlId::ToggleCloseToTray, {inner_x, toggle_y0 + 56.0f, inner_w, 24.0f}});
+        const float toggle_y0 = py + 98.0f;
+        out.hit_boxes.push_back({ControlId::PinTop, {inner_x, toggle_y0, inner_w, 23.0f}});
+        out.hit_boxes.push_back({ControlId::ToggleDock, {inner_x, toggle_y0 + 26.0f, inner_w, 23.0f}});
+        out.hit_boxes.push_back({ControlId::ToggleCloseToTray, {inner_x, toggle_y0 + 52.0f, inner_w, 23.0f}});
+        out.hit_boxes.push_back({ControlId::ToggleVoiceFilter, {inner_x, toggle_y0 + 78.0f, inner_w, 23.0f}});
     } else if (device_menu_open && device_count > 0) {
         const std::size_t rows = std::min<std::size_t>(device_count, 6);
         const float pop_w = std::min(260.0f, w - kPad * 2.0f);

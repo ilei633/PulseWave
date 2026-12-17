@@ -35,6 +35,7 @@ enum class ControlId {
     Theme3,
     Theme4,
     ToggleCloseToTray,
+    ToggleVoiceFilter,
     DeviceItem0 = 100,
 };
 

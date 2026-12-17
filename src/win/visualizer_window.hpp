@@ -48,6 +48,8 @@ private:
 
     HRESULT ensure_device_resources();
     void discard_device_resources();
+    bool ensure_layer_surface(int width_px, int height_px);
+    void destroy_layer_surface();
 
     void on_tick();
     void on_render();
@@ -99,8 +101,13 @@ private:
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_factory_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> render_target_;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> render_target_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    HDC layer_dc_ = nullptr;
+    HBITMAP layer_bmp_ = nullptr;
+    HGDIOBJ layer_old_bmp_ = nullptr;
+    int layer_w_px_ = 0;
+    int layer_h_px_ = 0;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_title_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_artist_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_caption_;

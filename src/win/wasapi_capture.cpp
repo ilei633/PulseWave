@@ -10,6 +10,8 @@
 #include <Windows.h>
 #include <initguid.h>
 #include <Audioclient.h>
+#include <audioclientactivationparams.h>
+#include <audiopolicy.h>
 #include <Mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <propkey.h>
@@ -23,6 +25,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cwctype>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pulse::win {
@@ -196,6 +201,230 @@ void convert_frames_to_mono(const BYTE* data,
     }
 }
 
+bool is_process_loopback_supported_os() noexcept {
+    struct RtlOsVersionInfoW {
+        ULONG dwOSVersionInfoSize;
+        ULONG dwMajorVersion;
+        ULONG dwMinorVersion;
+        ULONG dwBuildNumber;
+        ULONG dwPlatformId;
+        WCHAR szCSDVersion[128];
+    };
+    using FnRtlGetVersion = LONG(WINAPI*)(RtlOsVersionInfoW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    auto fn = reinterpret_cast<FnRtlGetVersion>(GetProcAddress(ntdll, "RtlGetVersion"));
+    if (!fn) return false;
+    RtlOsVersionInfoW info{};
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (fn(&info) != 0) return false;
+    return info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 20348);
+}
+
+std::wstring resolve_process_name(DWORD pid, std::unordered_map<DWORD, std::wstring>& cache) {
+    if (pid == 0) return {};
+    if (auto it = cache.find(pid); it != cache.end()) {
+        return it->second;
+    }
+    std::wstring name;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc) {
+        wchar_t buf[MAX_PATH]{};
+        DWORD sz = MAX_PATH;
+        if (QueryFullProcessImageNameW(proc, 0, buf, &sz) && sz > 0) {
+            std::wstring_view full(buf, sz);
+            const std::size_t slash = full.find_last_of(L"\\/");
+            name = (slash != std::wstring_view::npos) ? std::wstring(full.substr(slash + 1)) : std::wstring(full);
+            for (wchar_t& ch : name) {
+                ch = static_cast<wchar_t>(std::towlower(ch));
+            }
+        }
+        CloseHandle(proc);
+    }
+    if (!name.empty()) {
+        if (cache.size() > 256) cache.clear();
+        cache.emplace(pid, name);
+    }
+    return name;
+}
+
+bool poll_audio_sessions(IAudioSessionManager2* mgr,
+                         std::unordered_map<DWORD, std::wstring>& pid_cache,
+                         std::vector<pulse::core::AudioSessionActivity>& out) {
+    out.clear();
+    if (!mgr) return false;
+
+    ComPtr<IAudioSessionEnumerator> enumerator;
+    if (FAILED(mgr->GetSessionEnumerator(&enumerator)) || !enumerator) {
+        return false;
+    }
+
+    int count = 0;
+    if (FAILED(enumerator->GetCount(&count)) || count <= 0) {
+        return true;
+    }
+
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(enumerator->GetSession(i, &ctrl)) || !ctrl) continue;
+
+        AudioSessionState state = AudioSessionStateInactive;
+        ctrl->GetState(&state);
+
+        DWORD pid = 0;
+        bool sys_sounds = false;
+        ComPtr<IAudioSessionControl2> ctrl2;
+        if (SUCCEEDED(ctrl.As(&ctrl2)) && ctrl2) {
+            ctrl2->GetProcessId(&pid);
+            sys_sounds = (ctrl2->IsSystemSoundsSession() == S_OK);
+        }
+
+        float peak = 0.0f;
+        ComPtr<IAudioMeterInformation> meter;
+        if (SUCCEEDED(ctrl.As(&meter)) && meter) {
+            meter->GetPeakValue(&peak);
+        }
+
+        out.push_back({
+            static_cast<std::uint32_t>(pid),
+            resolve_process_name(pid, pid_cache),
+            peak,
+            state == AudioSessionStateActive,
+            sys_sounds,
+        });
+    }
+    return true;
+}
+
+class ProcessLoopbackCompletion final : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
+public:
+    ProcessLoopbackCompletion() : done_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~ProcessLoopbackCompletion() {
+        if (done_event_) CloseHandle(done_event_);
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const long next = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (next == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(next);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAgileObject)) {
+            *ppv = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
+            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* operation) override {
+        if (operation) {
+            HRESULT act_hr = E_FAIL;
+            ComPtr<IUnknown> punk;
+            if (SUCCEEDED(operation->GetActivateResult(&act_hr, &punk)) && SUCCEEDED(act_hr) && punk) {
+                punk.As(&client_);
+                result_hr_ = client_ ? S_OK : E_NOINTERFACE;
+            } else {
+                result_hr_ = FAILED(act_hr) ? act_hr : E_FAIL;
+            }
+        }
+        if (done_event_) SetEvent(done_event_);
+        return S_OK;
+    }
+
+    bool wait(DWORD timeout_ms) const noexcept {
+        return done_event_ && WaitForSingleObject(done_event_, timeout_ms) == WAIT_OBJECT_0;
+    }
+    HRESULT result_hr() const noexcept { return result_hr_; }
+    ComPtr<IAudioClient> client() const noexcept { return client_; }
+
+private:
+    std::atomic<long> ref_count_{1};
+    HANDLE done_event_ = nullptr;
+    HRESULT result_hr_ = E_FAIL;
+    ComPtr<IAudioClient> client_;
+};
+
+bool try_activate_process_loopback(DWORD target_pid,
+                                   PROCESS_LOOPBACK_MODE mode,
+                                   ComPtr<IAudioClient>& out_client,
+                                   UINT16& out_channels,
+                                   UINT32& out_rate) {
+    if (target_pid == 0) return false;
+
+    HMODULE mmdev = LoadLibraryW(L"Mmdevapi.dll");
+    if (!mmdev) return false;
+
+    using FnActivateAsync = HRESULT(WINAPI*)(
+        LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*, IActivateAudioInterfaceAsyncOperation**);
+    auto activate_fn = reinterpret_cast<FnActivateAsync>(
+        GetProcAddress(mmdev, "ActivateAudioInterfaceAsync"));
+    if (!activate_fn) return false;
+
+    AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = target_pid;
+    params.ProcessLoopbackParams.ProcessLoopbackMode = mode;
+
+    PROPVARIANT prop{};
+    prop.vt = VT_BLOB;
+    prop.blob.cbSize = sizeof(params);
+    prop.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+
+    ComPtr<ProcessLoopbackCompletion> completion(new ProcessLoopbackCompletion());
+    ComPtr<IActivateAudioInterfaceAsyncOperation> async_op;
+    HRESULT hr = activate_fn(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        __uuidof(IAudioClient),
+        &prop,
+        completion.Get(),
+        &async_op);
+    if (FAILED(hr) || !completion->wait(1000) || FAILED(completion->result_hr())) {
+        return false;
+    }
+
+    ComPtr<IAudioClient> client = completion->client();
+    if (!client) return false;
+
+    WAVEFORMATEXTENSIBLE wf{};
+    wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wf.Format.nChannels = 2;
+    wf.Format.nSamplesPerSec = 48000;
+    wf.Format.wBitsPerSample = 32;
+    wf.Format.nBlockAlign = 8;
+    wf.Format.nAvgBytesPerSec = 48000 * 8;
+    wf.Format.cbSize = 22;
+    wf.Samples.wValidBitsPerSample = 32;
+    wf.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
+    wf.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+    constexpr REFERENCE_TIME kBufferDuration = 1000000;
+    hr = client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, kBufferDuration, 0, &wf.Format, nullptr);
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    out_client = std::move(client);
+    out_channels = 2;
+    out_rate = 48000;
+    return true;
+}
+
 }  // namespace
 
 WasapiCapture::~WasapiCapture() {
@@ -279,6 +508,18 @@ void WasapiCapture::toggle_mute() {
     last_local_vol_change_ms_ = GetTickCount64();
 }
 
+void WasapiCapture::update_media_hint(pulse::core::MediaFilterHint hint) {
+    std::lock_guard<std::mutex> lock(hint_mutex_);
+    media_hint_ = std::move(hint);
+}
+
+void WasapiCapture::set_voice_filter_enabled(bool enabled) {
+    voice_filter_enabled_.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        voice_suppressed_.store(false, std::memory_order_release);
+    }
+}
+
 void WasapiCapture::set_device_name(std::wstring name) {
     std::lock_guard<std::mutex> lock(meta_mutex_);
     device_name_ = std::move(name);
@@ -352,6 +593,10 @@ void WasapiCapture::capture_thread_main() {
     enumerator->RegisterEndpointNotificationCallback(notif.Get());
 
     std::vector<float> mono_scratch;
+    std::unordered_map<DWORD, std::wstring> pid_name_cache;
+    std::vector<pulse::core::AudioSessionActivity> sessions_scratch;
+    const bool process_loopback_os_ok = is_process_loopback_supported_os();
+    bool process_loopback_runtime_failed = false;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         device_dirty_.store(false, std::memory_order_release);
@@ -366,6 +611,7 @@ void WasapiCapture::capture_thread_main() {
                 {
                     std::lock_guard<std::mutex> lock(meta_mutex_);
                     selected_device_id_.clear();
+                    target_id.clear();
                 }
                 hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
             }
@@ -375,6 +621,7 @@ void WasapiCapture::capture_thread_main() {
 
         if (FAILED(hr) || !device) {
             capturing_.store(false, std::memory_order_release);
+            process_isolated_.store(false, std::memory_order_release);
             set_device_name(L"Нет активного аудиовыхода");
             WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
             continue;
@@ -396,44 +643,86 @@ void WasapiCapture::capture_thread_main() {
             }
         }
 
+        ComPtr<IAudioSessionManager2> session_mgr;
+        device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                         reinterpret_cast<void**>(session_mgr.GetAddressOf()));
+
+        pulse::core::MediaFilterHint init_hint{};
+        {
+            std::lock_guard<std::mutex> lock(hint_mutex_);
+            init_hint = media_hint_;
+        }
+        const bool filter_on_open = voice_filter_enabled_.load(std::memory_order_acquire);
+        const bool has_init_sessions = poll_audio_sessions(session_mgr.Get(), pid_name_cache, sessions_scratch);
+        const auto init_decision = pulse::core::evaluate_audio_filter(
+            filter_on_open ? pulse::core::AudioFilterMode::MusicOnly : pulse::core::AudioFilterMode::AllSystem,
+            has_init_sessions, sessions_scratch, init_hint, false);
+
         ComPtr<IAudioClient> client;
-        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                              reinterpret_cast<void**>(client.GetAddressOf()));
-        if (FAILED(hr) || !client) {
-            capturing_.store(false, std::memory_order_release);
-            WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
-            continue;
+        SampleEncoding enc = SampleEncoding::Unknown;
+        UINT16 channels = 0;
+        UINT32 rate = 0;
+        bool isolated_now = false;
+        std::uint32_t isolated_pid = 0;
+
+        if (process_loopback_os_ok && !process_loopback_runtime_failed && filter_on_open &&
+            target_id.empty() && init_decision.preferred_music_pid != 0) {
+            if (try_activate_process_loopback(init_decision.preferred_music_pid,
+                                              PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                                              client, channels, rate)) {
+                enc = SampleEncoding::Float32;
+                isolated_now = true;
+                isolated_pid = init_decision.preferred_music_pid;
+            } else {
+                process_loopback_runtime_failed = true;
+            }
         }
 
-        WAVEFORMATEX* mix_fmt = nullptr;
-        hr = client->GetMixFormat(&mix_fmt);
-        if (FAILED(hr) || !mix_fmt) {
-            capturing_.store(false, std::memory_order_release);
-            WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
-            continue;
+        if (!isolated_now) {
+            hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                  reinterpret_cast<void**>(client.GetAddressOf()));
+            if (FAILED(hr) || !client) {
+                capturing_.store(false, std::memory_order_release);
+                process_isolated_.store(false, std::memory_order_release);
+                WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
+                continue;
+            }
+
+            WAVEFORMATEX* mix_fmt = nullptr;
+            hr = client->GetMixFormat(&mix_fmt);
+            if (FAILED(hr) || !mix_fmt) {
+                capturing_.store(false, std::memory_order_release);
+                process_isolated_.store(false, std::memory_order_release);
+                WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
+                continue;
+            }
+
+            enc = detect_encoding(mix_fmt);
+            channels = mix_fmt->nChannels;
+            rate = mix_fmt->nSamplesPerSec;
+
+            constexpr REFERENCE_TIME kBufferDuration = 1000000;
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                    kBufferDuration, 0, mix_fmt, nullptr);
+            CoTaskMemFree(mix_fmt);
+            mix_fmt = nullptr;
+
+            if (FAILED(hr) || enc == SampleEncoding::Unknown) {
+                capturing_.store(false, std::memory_order_release);
+                process_isolated_.store(false, std::memory_order_release);
+                set_last_error(L"Формат аудиоустройства не поддерживается");
+                WaitForSingleObject(static_cast<HANDLE>(stop_event_), 500);
+                continue;
+            }
         }
 
-        const SampleEncoding enc = detect_encoding(mix_fmt);
-        const UINT16 channels = mix_fmt->nChannels;
-        const UINT32 rate = mix_fmt->nSamplesPerSec;
-
-        constexpr REFERENCE_TIME kBufferDuration = 1000000;
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                kBufferDuration, 0, mix_fmt, nullptr);
-        CoTaskMemFree(mix_fmt);
-        mix_fmt = nullptr;
-
-        if (FAILED(hr) || enc == SampleEncoding::Unknown) {
-            capturing_.store(false, std::memory_order_release);
-            set_last_error(L"Формат аудиоустройства не поддерживается");
-            WaitForSingleObject(static_cast<HANDLE>(stop_event_), 500);
-            continue;
-        }
+        process_isolated_.store(isolated_now, std::memory_order_release);
 
         ComPtr<IAudioCaptureClient> capture;
         hr = client->GetService(IID_PPV_ARGS(&capture));
         if (FAILED(hr) || !capture) {
             capturing_.store(false, std::memory_order_release);
+            process_isolated_.store(false, std::memory_order_release);
             WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
             continue;
         }
@@ -442,6 +731,7 @@ void WasapiCapture::capture_thread_main() {
         hr = client->Start();
         if (FAILED(hr)) {
             capturing_.store(false, std::memory_order_release);
+            process_isolated_.store(false, std::memory_order_release);
             WaitForSingleObject(static_cast<HANDLE>(stop_event_), 400);
             continue;
         }
@@ -449,6 +739,11 @@ void WasapiCapture::capture_thread_main() {
         set_last_error({});
         capturing_.store(true, std::memory_order_release);
         std::uint64_t last_vol_poll_ms = 0;
+        std::uint64_t last_session_poll_ms = 0;
+        std::uint64_t last_valid_media_ms = 0;
+        bool allow_audio = true;
+        std::uint64_t music_pid_switch_since_ms = 0;
+        std::uint32_t candidate_music_pid = 0;
 
         while (!stop_requested_.load(std::memory_order_acquire) &&
                !device_dirty_.load(std::memory_order_acquire)) {
@@ -490,6 +785,58 @@ void WasapiCapture::capture_thread_main() {
                 }
             }
 
+            const std::uint64_t now_ms = GetTickCount64();
+            const bool filter_enabled = voice_filter_enabled_.load(std::memory_order_acquire);
+            if (isolated_now && !filter_enabled) {
+                break;
+            }
+
+            const std::uint64_t poll_interval = isolated_now ? 180ULL : 20ULL;
+            if (session_mgr && (now_ms - last_session_poll_ms >= poll_interval)) {
+                last_session_poll_ms = now_ms;
+                pulse::core::MediaFilterHint hint{};
+                {
+                    std::lock_guard<std::mutex> lock(hint_mutex_);
+                    hint = media_hint_;
+                }
+                const bool has_sessions = poll_audio_sessions(session_mgr.Get(), pid_name_cache, sessions_scratch);
+                const auto dec = pulse::core::evaluate_audio_filter(
+                    filter_enabled ? pulse::core::AudioFilterMode::MusicOnly : pulse::core::AudioFilterMode::AllSystem,
+                    has_sessions, sessions_scratch, hint, isolated_now);
+
+                voice_suppressed_.store(filter_enabled && dec.suppressed_voice, std::memory_order_release);
+
+                if (!filter_enabled || dec.allow_audio) {
+                    allow_audio = true;
+                    last_valid_media_ms = now_ms;
+                } else if (dec.suppressed_voice || !hint.is_playing || last_valid_media_ms == 0 ||
+                           (now_ms - last_valid_media_ms) >= 220) {
+                    allow_audio = false;
+                }
+
+                // On Win 10 20348+ / Win 11 default endpoint, switch into/out of true process isolation dynamically
+                if (process_loopback_os_ok && !process_loopback_runtime_failed && filter_enabled &&
+                    target_id.empty()) {
+                    const std::uint32_t next_pid = dec.preferred_music_pid;
+                    if (isolated_now && next_pid != isolated_pid) {
+                        break;
+                    }
+                    if (!isolated_now && next_pid != 0) {
+                        if (candidate_music_pid != next_pid) {
+                            candidate_music_pid = next_pid;
+                            music_pid_switch_since_ms = now_ms;
+                        } else if (now_ms - music_pid_switch_since_ms >= 220) {
+                            break;
+                        }
+                    } else {
+                        candidate_music_pid = 0;
+                    }
+                }
+            } else if (!filter_enabled) {
+                voice_suppressed_.store(false, std::memory_order_release);
+                allow_audio = true;
+            }
+
             UINT32 packet_len = 0;
             hr = capture->GetNextPacketSize(&packet_len);
             if (FAILED(hr)) break;
@@ -505,7 +852,7 @@ void WasapiCapture::capture_thread_main() {
                 }
                 const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 if (frames > 0) {
-                    convert_frames_to_mono(data, frames, channels, enc, silent, mono_scratch);
+                    convert_frames_to_mono(data, frames, channels, enc, silent || !allow_audio, mono_scratch);
                     ring_.push(mono_scratch);
                 }
                 capture->ReleaseBuffer(frames);
@@ -522,6 +869,7 @@ void WasapiCapture::capture_thread_main() {
 
         client->Stop();
         capturing_.store(false, std::memory_order_release);
+        process_isolated_.store(false, std::memory_order_release);
     }
 
     enumerator->UnregisterEndpointNotificationCallback(notif.Get());

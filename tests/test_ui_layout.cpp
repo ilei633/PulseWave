@@ -117,6 +117,13 @@ PULSE_TEST("popover_captures_clicks_above_underlying_controls_and_slider_math") 
             layout, theme2->rect.x + 4.0f, theme2->rect.y + 4.0f)),
         static_cast<int>(pulse::core::ControlId::Theme2));
 
+    const auto* close_tray = find_control(layout, pulse::core::ControlId::ToggleCloseToTray);
+    const auto* voice_filter = find_control(layout, pulse::core::ControlId::ToggleVoiceFilter);
+    PULSE_EXPECT_TRUE(close_tray != nullptr && voice_filter != nullptr);
+    PULSE_EXPECT_TRUE(layout.settings_popover.contains(voice_filter->rect.x + 4.0f, voice_filter->rect.y + 4.0f));
+    PULSE_EXPECT_TRUE(voice_filter->rect.bottom() <= layout.settings_popover.bottom());
+    PULSE_EXPECT_TRUE(!rects_overlap(close_tray->rect, voice_filter->rect));
+
     const pulse::core::UiRect bar{100.0f, 20.0f, 200.0f, 14.0f};
     PULSE_EXPECT_NEAR(pulse::core::slider_ratio_from_x(bar, 50.0f), 0.0f, 1e-5);
     PULSE_EXPECT_NEAR(pulse::core::slider_ratio_from_x(bar, 200.0f), 0.5f, 1e-5);

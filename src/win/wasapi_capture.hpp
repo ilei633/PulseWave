@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio_filter.hpp"
 #include "core/ring_buffer.hpp"
 
 #include <atomic>
@@ -54,6 +55,18 @@ public:
     void set_master_volume(float scalar);
     void toggle_mute();
 
+    void update_media_hint(pulse::core::MediaFilterHint hint);
+    void set_voice_filter_enabled(bool enabled);
+    bool voice_filter_enabled() const noexcept {
+        return voice_filter_enabled_.load(std::memory_order_acquire);
+    }
+    bool is_voice_suppressed() const noexcept {
+        return voice_suppressed_.load(std::memory_order_acquire);
+    }
+    bool is_process_isolated() const noexcept {
+        return process_isolated_.load(std::memory_order_acquire);
+    }
+
     void notify_default_device_changed() noexcept {
         device_dirty_.store(true, std::memory_order_release);
     }
@@ -71,6 +84,9 @@ private:
     std::atomic<std::uint32_t> sample_rate_{48000};
     std::atomic<float> master_volume_{0.75f};
     std::atomic<bool> muted_{false};
+    std::atomic<bool> voice_filter_enabled_{true};
+    std::atomic<bool> voice_suppressed_{false};
+    std::atomic<bool> process_isolated_{false};
 
     void* stop_event_ = nullptr;
     std::thread worker_;
@@ -83,6 +99,9 @@ private:
     std::optional<float> pending_volume_;
     bool pending_mute_toggle_ = false;
     std::uint64_t last_local_vol_change_ms_ = 0;
+
+    mutable std::mutex hint_mutex_;
+    pulse::core::MediaFilterHint media_hint_{};
 };
 
 }  // namespace pulse::win

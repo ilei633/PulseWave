@@ -173,6 +173,11 @@ MediaSnapshot SmtcClient::snapshot() const {
     return state_;
 }
 
+pulse::core::MediaFilterHint SmtcClient::filter_hint() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {state_.has_session, state_.is_playing, state_.app_id};
+}
+
 void SmtcClient::send_command(CommandType cmd) {
     {
         std::lock_guard<std::mutex> lock(mutex_);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/audio_filter.hpp"
 #include "core/themes.hpp"
 
 #include <cstdint>
@@ -54,6 +55,7 @@ public:
     void stop();
 
     MediaSnapshot snapshot() const;
+    pulse::core::MediaFilterHint filter_hint() const;
     void send_command(CommandType cmd);
     void seek_to(std::int64_t seconds);
 

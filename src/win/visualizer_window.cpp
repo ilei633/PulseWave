@@ -32,6 +32,7 @@ constexpr int kMenuDock = 1003;
 constexpr int kMenuNextMode = 1004;
 constexpr int kMenuNextTheme = 1005;
 constexpr int kMenuExit = 1006;
+constexpr int kMenuVoiceFilter = 1007;
 
 constexpr float kMinDragStudioW = 330.0f;
 constexpr float kMinDragStudioH = 175.0f;
@@ -230,27 +231,13 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
     dpi_ = GetDpiForWindow(hwnd_);
     if (dpi_ == 0) dpi_ = 96;
 
-    // Start at alpha=0 before showing so the window fades in smoothly
+    // Initialize offscreen layered surface at alpha=0 before showing so corners are transparent and fade-in is smooth
+    constexpr DWORD kDwmWindowCornerPref = 33;
+    constexpr DWORD kDwmDoNotRound = 1;
+    DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPref, &kDwmDoNotRound, sizeof(kDwmDoNotRound));
+
     window_alpha_ = 0.0f;
     applied_alpha_byte_ = 0;
-    SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
-
-    MARGINS margins{1, 1, 1, 1};
-    DwmExtendFrameIntoClientArea(hwnd_, &margins);
-
-    constexpr DWORD kDwmUseDarkMode = 20;
-    constexpr DWORD kDwmWindowCornerPref = 33;
-    constexpr DWORD kDwmBorderColor = 34;
-    constexpr DWORD kDwmRound = 2;
-    const BOOL dark_true = TRUE;
-    const DWORD corner_pref = kDwmRound;
-    const COLORREF border_col = RGB(42, 45, 56);
-    DwmSetWindowAttribute(hwnd_, kDwmUseDarkMode, &dark_true, sizeof(dark_true));
-    DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPref, &corner_pref, sizeof(corner_pref));
-    DwmSetWindowAttribute(hwnd_, kDwmBorderColor, &border_col, sizeof(border_col));
-
-    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     tray_data_.cbSize = sizeof(NOTIFYICONDATAW);
     tray_data_.hWnd = hwnd_;
@@ -263,8 +250,8 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
 
     cached_devices_ = capture_.output_devices();
     rebuild_layout();
+    on_render();
     ShowWindow(hwnd_, n_cmd_show);
-    UpdateWindow(hwnd_);
     SetTimer(hwnd_, kTimerIdRender, 16, nullptr);
     return true;
 }
@@ -363,7 +350,6 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             BeginPaint(hwnd_, &ps);
-            on_render();
             EndPaint(hwnd_, &ps);
             return 0;
         }
@@ -383,10 +369,10 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                         restore_studio_h_dip_ = studio_height_dip_;
                     }
                 }
-                if (render_target_) {
-                    render_target_->Resize(D2D1::SizeU(pw, ph));
-                }
                 rebuild_layout();
+                if (!hidden_to_tray_) {
+                    on_render();
+                }
             }
             return 0;
         }
@@ -404,6 +390,9 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 render_target_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
             }
             rebuild_layout();
+            if (!hidden_to_tray_) {
+                on_render();
+            }
             return 0;
         }
 
@@ -444,19 +433,19 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
 
             if (dragging_seek_) {
                 seek_preview_ratio_ = pulse::core::slider_ratio_from_x(layout_.seek_bar, x);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
             if (dragging_volume_) {
                 capture_.set_master_volume(pulse::core::slider_ratio_from_x(layout_.volume_bar, x));
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
 
             const ControlId next_hover = pulse::core::hit_test_layout(layout_, x, y);
             if (next_hover != hovered_id_) {
                 hovered_id_ = next_hover;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
             }
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&tme);
@@ -466,7 +455,7 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             if (hovered_id_ != ControlId::None && !dragging_seek_ && !dragging_volume_) {
                 hovered_id_ = ControlId::None;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
             }
             return 0;
 
@@ -486,33 +475,33 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 dragging_seek_ = true;
                 seek_preview_ratio_ = pulse::core::slider_ratio_from_x(layout_.seek_bar, x);
                 SetCapture(hwnd_);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
             if (hit == ControlId::VolumeBar) {
                 dragging_volume_ = true;
                 capture_.set_master_volume(pulse::core::slider_ratio_from_x(layout_.volume_bar, x));
                 SetCapture(hwnd_);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
             if (hit != ControlId::None) {
                 pressed_id_ = hit;
                 SetCapture(hwnd_);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
 
             if (settings_open_ && !layout_.settings_popover.contains(x, y)) {
                 settings_open_ = false;
                 rebuild_layout();
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
             if (device_menu_open_ && !layout_.device_popover.contains(x, y)) {
                 device_menu_open_ = false;
                 rebuild_layout();
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
 
@@ -554,13 +543,13 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                     optimistic_seek_ms_ = GetTickCount64();
                     smtc_.seek_to(target);
                 }
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
             if (dragging_volume_) {
                 dragging_volume_ = false;
                 ReleaseCapture();
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                on_render();
                 return 0;
             }
             if (pressed_id_ != ControlId::None) {
@@ -571,7 +560,9 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 if (hit == target) {
                     handle_control_click(target, x);
                 }
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (IsWindow(hwnd_) && !hidden_to_tray_) {
+                    on_render();
+                }
                 return 0;
             }
             break;
@@ -593,7 +584,7 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             const int delta = GET_WHEEL_DELTA_WPARAM(wp);
             const float step = (delta > 0 ? 0.04f : -0.04f);
             capture_.set_master_volume(capture_.master_volume() + step);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            on_render();
             return 0;
         }
 
@@ -636,7 +627,9 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 default:
                     return 0;
             }
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            if (!hidden_to_tray_) {
+                on_render();
+            }
             return 0;
 
         case kWmTrayIcon:
@@ -656,8 +649,12 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                                            ? LayoutMode::MiniTile
                                            : LayoutMode::StudioCard);
                     break;
-                case kMenuNextMode:  cycle_mode(); break;
-                case kMenuNextTheme: cycle_theme(); break;
+                case kMenuNextMode:  cycle_mode(); on_render(); break;
+                case kMenuNextTheme: cycle_theme(); on_render(); break;
+                case kMenuVoiceFilter:
+                    capture_.set_voice_filter_enabled(!capture_.voice_filter_enabled());
+                    on_render();
+                    break;
                 case kMenuExit:      DestroyWindow(hwnd_); break;
                 default: break;
             }
@@ -684,22 +681,18 @@ HRESULT VisualizerWindow::ensure_device_resources() {
     if (render_target_) {
         return S_OK;
     }
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    const D2D1_SIZE_U size{
-        static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left)),
-        static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top)),
-    };
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-    props.dpiX = static_cast<float>(dpi_);
-    props.dpiY = static_cast<float>(dpi_);
+    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        static_cast<float>(dpi_),
+        static_cast<float>(dpi_),
+        D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
 
-    const HRESULT hr = d2d_factory_->CreateHwndRenderTarget(
-        props,
-        D2D1::HwndRenderTargetProperties(hwnd_, size),
-        &render_target_);
+    const HRESULT hr = d2d_factory_->CreateDCRenderTarget(&props, &render_target_);
     if (SUCCEEDED(hr)) {
         render_target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        render_target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         render_target_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush_);
         uploaded_thumb_rev_ = 0;
         cover_bitmap_.Reset();
@@ -711,7 +704,64 @@ void VisualizerWindow::discard_device_resources() {
     cover_bitmap_.Reset();
     brush_.Reset();
     render_target_.Reset();
+    destroy_layer_surface();
     uploaded_thumb_rev_ = 0;
+}
+
+bool VisualizerWindow::ensure_layer_surface(int width_px, int height_px) {
+    if (width_px <= 0 || height_px <= 0) {
+        return false;
+    }
+    if (layer_dc_ && layer_bmp_ && layer_w_px_ == width_px && layer_h_px_ == height_px) {
+        return true;
+    }
+    destroy_layer_surface();
+
+    HDC screen_dc = GetDC(nullptr);
+    layer_dc_ = CreateCompatibleDC(screen_dc);
+    if (layer_dc_) {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width_px;
+        bmi.bmiHeader.biHeight = -height_px;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        layer_bmp_ = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (layer_bmp_) {
+            layer_old_bmp_ = SelectObject(layer_dc_, layer_bmp_);
+            layer_w_px_ = width_px;
+            layer_h_px_ = height_px;
+        }
+    }
+    ReleaseDC(nullptr, screen_dc);
+    if (!layer_dc_ || !layer_bmp_) {
+        destroy_layer_surface();
+        return false;
+    }
+    return true;
+}
+
+void VisualizerWindow::destroy_layer_surface() {
+    if (layer_dc_) {
+        if (layer_old_bmp_) {
+            SelectObject(layer_dc_, layer_old_bmp_);
+            layer_old_bmp_ = nullptr;
+        }
+        if (layer_bmp_) {
+            DeleteObject(layer_bmp_);
+            layer_bmp_ = nullptr;
+        }
+        DeleteDC(layer_dc_);
+        layer_dc_ = nullptr;
+    } else if (layer_bmp_) {
+        DeleteObject(layer_bmp_);
+        layer_bmp_ = nullptr;
+    }
+    layer_w_px_ = 0;
+    layer_h_px_ = 0;
 }
 
 void VisualizerWindow::rebuild_layout() {
@@ -767,17 +817,15 @@ void VisualizerWindow::update_tile_anchor_from_screen() {
         const int nx = tile_anchor_right_ ? (tile_anchor_x_px_ - win_w) : tile_anchor_x_px_;
         SetWindowPos(hwnd_, nullptr, nx, rc.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         rebuild_layout();
+        if (!hidden_to_tray_) {
+            on_render();
+        }
     }
 }
 
 void VisualizerWindow::apply_window_opacity() {
-    if (!hwnd_) return;
     const float eased = pulse::core::ease_out_cubic(window_alpha_);
-    const BYTE b = static_cast<BYTE>(std::clamp(std::lround(eased * 248.0f), 0L, 255L));
-    if (b != applied_alpha_byte_) {
-        applied_alpha_byte_ = b;
-        SetLayeredWindowAttributes(hwnd_, 0, b, LWA_ALPHA);
-    }
+    applied_alpha_byte_ = static_cast<BYTE>(std::clamp(std::lround(eased * 248.0f), 0L, 255L));
 }
 
 void VisualizerWindow::switch_layout_mode(LayoutMode next_mode) {
@@ -818,6 +866,9 @@ void VisualizerWindow::switch_layout_mode(LayoutMode next_mode) {
         SetWindowPos(hwnd_, nullptr, nx, ny, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     rebuild_layout();
+    if (!hidden_to_tray_) {
+        on_render();
+    }
 }
 
 void VisualizerWindow::set_always_on_top(bool enabled) {
@@ -831,7 +882,7 @@ void VisualizerWindow::toggle_visibility() {
         hidden_to_tray_ = false;
         window_alpha_ = 0.0f;
         applied_alpha_byte_ = 0;
-        SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
+        on_render();
         ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);
     } else {
@@ -909,6 +960,9 @@ void VisualizerWindow::handle_control_click(ControlId id, float) {
         case ControlId::ToggleCloseToTray:
             close_to_tray_ = !close_to_tray_;
             break;
+        case ControlId::ToggleVoiceFilter:
+            capture_.set_voice_filter_enabled(!capture_.voice_filter_enabled());
+            break;
         default: {
             const int raw = static_cast<int>(id);
             const int base = static_cast<int>(ControlId::DeviceItem0);
@@ -935,6 +989,8 @@ void VisualizerWindow::show_tray_menu() {
                 kMenuAlwaysOnTop, L"Поверх всех окон [P]");
     AppendMenuW(menu, MF_STRING | (layout_mode_ == LayoutMode::MiniTile ? MF_CHECKED : 0),
                 kMenuDock, L"Мини-плитка (квадрат) [C]");
+    AppendMenuW(menu, MF_STRING | (capture_.voice_filter_enabled() ? MF_CHECKED : 0),
+                kMenuVoiceFilter, L"Фильтр Discord и голоса");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuNextMode, L"Сменить режим [1-4]");
     AppendMenuW(menu, MF_STRING, kMenuNextTheme, L"Сменить тему [T]");
@@ -968,6 +1024,7 @@ void VisualizerWindow::on_tick() {
     }
 
     // 2. MiniTile hover-expand animation with 280ms leave grace + monitor-edge awareness
+    bool resized_this_tick = false;
     if (layout_mode_ == LayoutMode::MiniTile && !hidden_to_tray_ && !resizing_now_ && !dragging_window_) {
         POINT pt{};
         RECT rc{};
@@ -1004,10 +1061,11 @@ void VisualizerWindow::on_tick() {
             const int new_x = tile_anchor_right_ ? (tile_anchor_x_px_ - cur_w_px) : tile_anchor_x_px_;
             SetWindowPos(hwnd_, nullptr, new_x, rc.top, cur_w_px, cur_h_px,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            rebuild_layout();
+            resized_this_tick = true;
         }
     }
 
+    capture_.update_media_hint(smtc_.filter_hint());
     analyzer_.set_sample_rate(static_cast<float>(capture_.sample_rate()));
     while (true) {
         const std::size_t got = capture_.drain_samples(audio_drain_buf_);
@@ -1021,8 +1079,8 @@ void VisualizerWindow::on_tick() {
         ambient_bands_[i] = std::max(0.025f, 0.045f + 0.03f * std::sin(phase));
     }
 
-    if (!hidden_to_tray_) {
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (!hidden_to_tray_ && !resized_this_tick) {
+        on_render();
     }
 }
 
@@ -1108,7 +1166,19 @@ int VisualizerWindow::dip_to_px(float dip) const noexcept {
 }
 
 void VisualizerWindow::on_render() {
-    if (FAILED(ensure_device_resources()) || !render_target_ || !brush_) {
+    if (!hwnd_) return;
+    RECT win_rc{};
+    GetWindowRect(hwnd_, &win_rc);
+    const int w_px = std::max<int>(1, win_rc.right - win_rc.left);
+    const int h_px = std::max<int>(1, win_rc.bottom - win_rc.top);
+
+    if (FAILED(ensure_device_resources()) || !render_target_ || !brush_ ||
+        !ensure_layer_surface(w_px, h_px)) {
+        return;
+    }
+
+    RECT bind_rc{0, 0, w_px, h_px};
+    if (FAILED(render_target_->BindDC(layer_dc_, &bind_rc))) {
         return;
     }
 
@@ -1136,15 +1206,29 @@ void VisualizerWindow::on_render() {
     const HRESULT hr = render_target_->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
         discard_device_resources();
+        return;
     }
+
+    const float eased = pulse::core::ease_out_cubic(window_alpha_);
+    const BYTE alpha_byte = static_cast<BYTE>(std::clamp(std::lround(eased * 248.0f), 0L, 255L));
+    applied_alpha_byte_ = alpha_byte;
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, alpha_byte, AC_SRC_ALPHA};
+    POINT pt_dst{win_rc.left, win_rc.top};
+    SIZE sz{w_px, h_px};
+    POINT pt_src{0, 0};
+    HDC screen_dc = GetDC(nullptr);
+    UpdateLayeredWindow(hwnd_, screen_dc, &pt_dst, &sz, layer_dc_, &pt_src, 0, &bf, ULW_ALPHA);
+    ReleaseDC(nullptr, screen_dc);
 }
 
 void VisualizerWindow::draw_shell(float w, float h) {
-    render_target_->Clear(to_d2d(active_theme_.background, 1.0f));
+    render_target_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    const D2D1_ROUNDED_RECT shell_rr = D2D1::RoundedRect(
+        D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 14.0f, 14.0f);
+    brush_->SetColor(to_d2d(active_theme_.background, 1.0f));
+    render_target_->FillRoundedRectangle(shell_rr, brush_.Get());
     brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
-    render_target_->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 14.0f, 14.0f),
-        brush_.Get(), 1.0f);
+    render_target_->DrawRoundedRectangle(shell_rr, brush_.Get(), 1.0f);
 }
 
 void VisualizerWindow::draw_top_chrome(const MediaSnapshot& snap) {
@@ -1168,7 +1252,11 @@ void VisualizerWindow::draw_top_chrome(const MediaSnapshot& snap) {
 
     const wchar_t* src_lbl = formatted.is_yandex_source
         ? L"Яндекс Музыка"
-        : (snap.has_session ? L"Медиасессия" : L"WASAPI Live");
+        : (snap.has_session
+               ? L"Медиасессия"
+               : (capture_.is_voice_suppressed()
+                      ? L"Голос скрыт"
+                      : (capture_.is_process_isolated() ? L"Изоляция звука" : L"WASAPI Live")));
     if (font_caption_) {
         brush_->SetColor(to_d2d(formatted.is_yandex_source ? active_theme_.primary : active_theme_.text_secondary, 1.0f));
         render_target_->DrawTextW(
@@ -1751,7 +1839,7 @@ void VisualizerWindow::draw_settings_popover() {
         const wchar_t* h1 = L"ЦВЕТОВАЯ ТЕМА";
         brush_->SetColor(to_d2d(active_theme_.text_muted, pa));
         render_target_->DrawTextW(h1, static_cast<UINT32>(wcslen(h1)), font_caption_.Get(),
-                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 10.0f, pop_rc.right - 14.0f, pop_rc.top + 28.0f),
+                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 7.0f, pop_rc.right - 14.0f, pop_rc.top + 23.0f),
                                   brush_.Get());
     }
 
@@ -1783,7 +1871,7 @@ void VisualizerWindow::draw_settings_popover() {
                     brush_.Get());
             }
         } else if (box.id == ControlId::PinTop || box.id == ControlId::ToggleDock ||
-                   box.id == ControlId::ToggleCloseToTray) {
+                   box.id == ControlId::ToggleCloseToTray || box.id == ControlId::ToggleVoiceFilter) {
             const D2D1_RECT_F rc = to_rect(box.rect);
             if (hovered_id_ == box.id) {
                 brush_->SetColor(to_d2d(active_theme_.control, 0.8f * pa));
@@ -1797,9 +1885,12 @@ void VisualizerWindow::draw_settings_popover() {
             } else if (box.id == ControlId::ToggleDock) {
                 label = L"Мини-плитка (квадрат) [C]";
                 on = (layout_mode_ == LayoutMode::MiniTile);
-            } else {
+            } else if (box.id == ControlId::ToggleCloseToTray) {
                 label = L"Сворачивать в трей при ×";
                 on = close_to_tray_;
+            } else {
+                label = L"Фильтр Discord и голоса";
+                on = capture_.voice_filter_enabled();
             }
 
             if (font_caption_) {
@@ -1821,10 +1912,10 @@ void VisualizerWindow::draw_settings_popover() {
     }
 
     if (font_caption_) {
-        const wchar_t* h2 = L"ОКНО И ПОВЕДЕНИЕ";
+        const wchar_t* h2 = L"ОКНО И ЗВУК";
         brush_->SetColor(to_d2d(active_theme_.text_muted, pa));
         render_target_->DrawTextW(h2, static_cast<UINT32>(wcslen(h2)), font_caption_.Get(),
-                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 96.0f, pop_rc.right - 14.0f, pop_rc.top + 114.0f),
+                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 76.0f, pop_rc.right - 14.0f, pop_rc.top + 93.0f),
                                   brush_.Get());
     }
 }
