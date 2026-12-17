@@ -73,3 +73,31 @@ PULSE_TEST("audio_filter_allows_browser_playback_when_playing_or_all_system") {
     PULSE_EXPECT_TRUE(d.allow_audio);
     PULSE_EXPECT_EQ(d.preferred_music_pid, 5100u);
 }
+
+PULSE_TEST("audio_filter_allows_unlisted_simple_player_when_smtc_is_playing_with_discord_open") {
+    using namespace pulse::core;
+
+    // Friend sits in Discord voice channel (state=1, peak=0) and plays music in a custom/simple player
+    const std::vector<AudioSessionActivity> simple_player_and_discord{
+        {1616, L"Discord.exe", 0.0f, true, false},
+        {7777, L"SimpleCustomPlayer.exe", 0.24f, true, false},
+    };
+    const MediaFilterHint smtc_playing{true, true, L"SimpleCustomPlayer"};
+    const auto d1 = evaluate_audio_filter(AudioFilterMode::MusicOnly, true, simple_player_and_discord, smtc_playing);
+    PULSE_EXPECT_TRUE(d1.allow_audio);
+
+    // Even if driver reports 0 peak on sessions, active SMTC with silent Discord allows playback
+    const std::vector<AudioSessionActivity> zero_meter_and_discord{
+        {1616, L"Discord.exe", 0.0f, true, false},
+    };
+    const auto d2 = evaluate_audio_filter(AudioFilterMode::MusicOnly, true, zero_meter_and_discord, smtc_playing);
+    PULSE_EXPECT_TRUE(d2.allow_audio);
+
+    // Dedicated simple players (Win11 MediaPlayer / MPC-HC / PotPlayer) work even without SMTC
+    const std::vector<AudioSessionActivity> potplayer_only{
+        {1616, L"Discord.exe", 0.0f, true, false},
+        {8888, L"PotPlayerMini64.exe", 0.19f, true, false},
+    };
+    const auto d3 = evaluate_audio_filter(AudioFilterMode::MusicOnly, true, potplayer_only, {});
+    PULSE_EXPECT_TRUE(d3.allow_audio);
+}

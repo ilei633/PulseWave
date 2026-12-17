@@ -694,13 +694,13 @@ void WasapiCapture::capture_thread_main() {
         std::uint32_t isolated_pid = 0;
 
         if (process_loopback_os_ok && !process_loopback_runtime_failed && filter_on_open &&
-            target_id.empty() && init_decision.preferred_music_pid != 0) {
-            if (try_activate_process_loopback(init_decision.preferred_music_pid,
-                                              PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            target_id.empty() && init_decision.primary_comms_pid != 0) {
+            if (try_activate_process_loopback(init_decision.primary_comms_pid,
+                                              PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                                               client, channels, rate)) {
                 enc = SampleEncoding::Float32;
                 isolated_now = true;
-                isolated_pid = init_decision.preferred_music_pid;
+                isolated_pid = init_decision.primary_comms_pid;
             } else {
                 process_loopback_runtime_failed = true;
             }
@@ -770,9 +770,10 @@ void WasapiCapture::capture_thread_main() {
         std::uint64_t last_session_poll_ms = 0;
         std::uint64_t last_valid_media_ms = 0;
         std::uint64_t last_raw_signal_ms = 0;
+        std::uint64_t silence_watchdog_start_ms = 0;
         bool allow_audio = !filter_on_open || init_decision.allow_audio;
-        std::uint64_t music_pid_switch_since_ms = 0;
-        std::uint32_t candidate_music_pid = 0;
+        std::uint64_t comms_pid_switch_since_ms = 0;
+        std::uint32_t candidate_comms_pid = 0;
 
         while (!stop_requested_.load(std::memory_order_acquire) &&
                !device_dirty_.load(std::memory_order_acquire)) {
@@ -845,22 +846,44 @@ void WasapiCapture::capture_thread_main() {
                     allow_audio = false;
                 }
 
-                // On Win 10 20348+ / Win 11 default endpoint, switch into/out of true process isolation dynamically
+                // On Win 10 20348+ / Win 11 default endpoint, dynamically exclude/restore comms process tree
                 if (process_loopback_os_ok && !process_loopback_runtime_failed && filter_enabled &&
                     target_id.empty()) {
-                    const std::uint32_t next_pid = dec.preferred_music_pid;
-                    if (isolated_now && next_pid != isolated_pid) {
+                    const std::uint32_t next_comms_pid = dec.primary_comms_pid;
+                    if (isolated_now && next_comms_pid != isolated_pid) {
                         break;
                     }
-                    if (!isolated_now && next_pid != 0) {
-                        if (candidate_music_pid != next_pid) {
-                            candidate_music_pid = next_pid;
-                            music_pid_switch_since_ms = now_ms;
-                        } else if (now_ms - music_pid_switch_since_ms >= 220) {
+                    if (!isolated_now && next_comms_pid != 0) {
+                        if (candidate_comms_pid != next_comms_pid) {
+                            candidate_comms_pid = next_comms_pid;
+                            comms_pid_switch_since_ms = now_ms;
+                        } else if (now_ms - comms_pid_switch_since_ms >= 220) {
                             break;
                         }
                     } else {
-                        candidate_music_pid = 0;
+                        candidate_comms_pid = 0;
+                    }
+
+                    // Watchdog: if process loopback produces pure zeroes while music session reports peak > 0.01,
+                    // fall back cleanly to standard device loopback + session gate.
+                    if (isolated_now) {
+                        float non_comms_peak = 0.0f;
+                        for (const auto& s : sessions_scratch) {
+                            if (s.pid != 0 && !s.is_system_sounds && !pulse::core::is_comms_process(s.process_name)) {
+                                non_comms_peak = std::max(non_comms_peak, s.peak);
+                            }
+                        }
+                        const bool isolated_silent = (last_raw_signal_ms == 0) || (now_ms - last_raw_signal_ms > 1200);
+                        if (non_comms_peak >= 0.01f && isolated_silent) {
+                            if (silence_watchdog_start_ms == 0) {
+                                silence_watchdog_start_ms = now_ms;
+                            } else if (now_ms - silence_watchdog_start_ms >= 1400) {
+                                process_loopback_runtime_failed = true;
+                                break;
+                            }
+                        } else {
+                            silence_watchdog_start_ms = 0;
+                        }
                     }
                 }
             } else if (!filter_enabled) {
@@ -883,18 +906,18 @@ void WasapiCapture::capture_thread_main() {
                 }
                 const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 if (frames > 0) {
-                    if (allow_audio) {
-                        convert_frames_to_mono(data, frames, channels, enc, silent, mono_scratch);
-                    } else {
-                        if (!silent) {
-                            convert_frames_to_mono(data, frames, channels, enc, false, mono_scratch);
-                            for (float s : mono_scratch) {
-                                if (std::fabs(s) > 0.0012f) {
-                                    last_raw_signal_ms = GetTickCount64();
-                                    break;
-                                }
+                    if (!silent) {
+                        convert_frames_to_mono(data, frames, channels, enc, false, mono_scratch);
+                        for (float s : mono_scratch) {
+                            if (std::fabs(s) > 0.0008f) {
+                                last_raw_signal_ms = GetTickCount64();
+                                break;
                             }
                         }
+                        if (!allow_audio) {
+                            std::fill(mono_scratch.begin(), mono_scratch.end(), 0.0f);
+                        }
+                    } else {
                         mono_scratch.assign(frames, 0.0f);
                     }
                     ring_.push(mono_scratch);
