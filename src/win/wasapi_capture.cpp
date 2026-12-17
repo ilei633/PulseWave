@@ -13,6 +13,7 @@
 #include <audioclientactivationparams.h>
 #include <audiopolicy.h>
 #include <Mmdeviceapi.h>
+#include <TlHelp32.h>
 #include <endpointvolume.h>
 #include <propkey.h>
 #include <Functiondiscoverykeys_devpkey.h>
@@ -24,8 +25,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
-#include <cwctype>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -221,6 +222,19 @@ bool is_process_loopback_supported_os() noexcept {
     return info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 20348);
 }
 
+std::wstring to_unicode_lower(std::wstring s) {
+    for (wchar_t& ch : s) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        } else if (ch >= 0x0410 && ch <= 0x042F) {
+            ch = static_cast<wchar_t>(ch + 0x20);
+        } else if (ch == 0x0401) {
+            ch = 0x0451;
+        }
+    }
+    return s;
+}
+
 std::wstring resolve_process_name(DWORD pid, std::unordered_map<DWORD, std::wstring>& cache) {
     if (pid == 0) return {};
     if (auto it = cache.find(pid); it != cache.end()) {
@@ -235,13 +249,27 @@ std::wstring resolve_process_name(DWORD pid, std::unordered_map<DWORD, std::wstr
             std::wstring_view full(buf, sz);
             const std::size_t slash = full.find_last_of(L"\\/");
             name = (slash != std::wstring_view::npos) ? std::wstring(full.substr(slash + 1)) : std::wstring(full);
-            for (wchar_t& ch : name) {
-                ch = static_cast<wchar_t>(std::towlower(ch));
-            }
         }
         CloseHandle(proc);
     }
+    if (name.empty()) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID == pid) {
+                        name = pe.szExeFile;
+                        break;
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+    }
     if (!name.empty()) {
+        name = to_unicode_lower(std::move(name));
         if (cache.size() > 256) cache.clear();
         cache.emplace(pid, name);
     }
@@ -741,7 +769,8 @@ void WasapiCapture::capture_thread_main() {
         std::uint64_t last_vol_poll_ms = 0;
         std::uint64_t last_session_poll_ms = 0;
         std::uint64_t last_valid_media_ms = 0;
-        bool allow_audio = true;
+        std::uint64_t last_raw_signal_ms = 0;
+        bool allow_audio = !filter_on_open || init_decision.allow_audio;
         std::uint64_t music_pid_switch_since_ms = 0;
         std::uint32_t candidate_music_pid = 0;
 
@@ -800,9 +829,11 @@ void WasapiCapture::capture_thread_main() {
                     hint = media_hint_;
                 }
                 const bool has_sessions = poll_audio_sessions(session_mgr.Get(), pid_name_cache, sessions_scratch);
+                const bool loopback_has_signal =
+                    (last_raw_signal_ms > 0) && (now_ms - last_raw_signal_ms <= 350);
                 const auto dec = pulse::core::evaluate_audio_filter(
                     filter_enabled ? pulse::core::AudioFilterMode::MusicOnly : pulse::core::AudioFilterMode::AllSystem,
-                    has_sessions, sessions_scratch, hint, isolated_now);
+                    has_sessions, sessions_scratch, hint, isolated_now, loopback_has_signal);
 
                 voice_suppressed_.store(filter_enabled && dec.suppressed_voice, std::memory_order_release);
 
@@ -852,7 +883,20 @@ void WasapiCapture::capture_thread_main() {
                 }
                 const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                 if (frames > 0) {
-                    convert_frames_to_mono(data, frames, channels, enc, silent || !allow_audio, mono_scratch);
+                    if (allow_audio) {
+                        convert_frames_to_mono(data, frames, channels, enc, silent, mono_scratch);
+                    } else {
+                        if (!silent) {
+                            convert_frames_to_mono(data, frames, channels, enc, false, mono_scratch);
+                            for (float s : mono_scratch) {
+                                if (std::fabs(s) > 0.0012f) {
+                                    last_raw_signal_ms = GetTickCount64();
+                                    break;
+                                }
+                            }
+                        }
+                        mono_scratch.assign(frames, 0.0f);
+                    }
                     ring_.push(mono_scratch);
                 }
                 capture->ReleaseBuffer(frames);

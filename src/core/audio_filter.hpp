@@ -50,6 +50,7 @@ AudioFilterDecision evaluate_audio_filter(AudioFilterMode mode,
                                           bool has_session_telemetry,
                                           std::span<const AudioSessionActivity> sessions,
                                           const MediaFilterHint& media,
-                                          bool os_process_isolated = false) noexcept;
+                                          bool os_process_isolated = false,
+                                          bool loopback_has_signal = false) noexcept;
 
 }  // namespace pulse::core

@@ -990,7 +990,7 @@ void VisualizerWindow::show_tray_menu() {
     AppendMenuW(menu, MF_STRING | (layout_mode_ == LayoutMode::MiniTile ? MF_CHECKED : 0),
                 kMenuDock, L"Мини-плитка (квадрат) [C]");
     AppendMenuW(menu, MF_STRING | (capture_.voice_filter_enabled() ? MF_CHECKED : 0),
-                kMenuVoiceFilter, L"Фильтр Discord и голоса");
+                kMenuVoiceFilter, L"Только музыка (без Discord)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuNextMode, L"Сменить режим [1-4]");
     AppendMenuW(menu, MF_STRING, kMenuNextTheme, L"Сменить тему [T]");
@@ -1889,7 +1889,7 @@ void VisualizerWindow::draw_settings_popover() {
                 label = L"Сворачивать в трей при ×";
                 on = close_to_tray_;
             } else {
-                label = L"Фильтр Discord и голоса";
+                label = L"Только музыка (без Discord)";
                 on = capture_.voice_filter_enabled();
             }
 
