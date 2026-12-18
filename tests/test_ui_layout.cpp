@@ -34,6 +34,11 @@ PULSE_TEST("studio_card_layout_has_no_overlaps_and_clean_bounds") {
     PULSE_EXPECT_TRUE(!rects_overlap(layout.seek_bar, find_control(layout, pulse::core::ControlId::PrevTrack)->rect));
     PULSE_EXPECT_TRUE(!rects_overlap(layout.mode_group_rect, layout.volume_bar));
     PULSE_EXPECT_TRUE(layout.volume_pct_rect.right() <= pulse::core::kDefaultStudioWidth);
+    PULSE_EXPECT_TRUE(find_control(layout, pulse::core::ControlId::ModeSparks) != nullptr);
+    PULSE_EXPECT_TRUE(find_control(layout, pulse::core::ControlId::ModeAura) != nullptr);
+    PULSE_EXPECT_TRUE(!rects_overlap(
+        find_control(layout, pulse::core::ControlId::ModeAura)->rect,
+        find_control(layout, pulse::core::ControlId::MuteToggle)->rect));
 
     const auto* play_box = find_control(layout, pulse::core::ControlId::PlayPause);
     PULSE_EXPECT_TRUE(play_box != nullptr);
@@ -118,11 +123,33 @@ PULSE_TEST("popover_captures_clicks_above_underlying_controls_and_slider_math") 
         static_cast<int>(pulse::core::ControlId::Theme2));
 
     const auto* close_tray = find_control(layout, pulse::core::ControlId::ToggleCloseToTray);
-    const auto* voice_filter = find_control(layout, pulse::core::ControlId::ToggleVoiceFilter);
-    PULSE_EXPECT_TRUE(close_tray != nullptr && voice_filter != nullptr);
-    PULSE_EXPECT_TRUE(layout.settings_popover.contains(voice_filter->rect.x + 4.0f, voice_filter->rect.y + 4.0f));
-    PULSE_EXPECT_TRUE(voice_filter->rect.bottom() <= layout.settings_popover.bottom());
-    PULSE_EXPECT_TRUE(!rects_overlap(close_tray->rect, voice_filter->rect));
+    const auto* cyc_mode = find_control(layout, pulse::core::ControlId::CycleWindowMode);
+    const auto* cyc_op = find_control(layout, pulse::core::ControlId::CycleBgOpacity);
+    PULSE_EXPECT_TRUE(close_tray == nullptr);
+    PULSE_EXPECT_TRUE(cyc_mode != nullptr && cyc_op != nullptr);
+    PULSE_EXPECT_TRUE(layout.settings_popover.contains(cyc_mode->rect.x + 4.0f, cyc_mode->rect.y + 4.0f));
+    PULSE_EXPECT_TRUE(!rects_overlap(cyc_mode->rect, cyc_op->rect));
+
+    const auto sys_layout = pulse::core::compute_studio_layout(
+        pulse::core::kDefaultStudioWidth, pulse::core::kDefaultStudioHeight,
+        pulse::core::LayoutMode::StudioCard, true, false, 2, 0.0f, false, 1);
+    const auto* voice_filter = find_control(sys_layout, pulse::core::ControlId::ToggleVoiceFilter);
+    const auto* player_vol = find_control(sys_layout, pulse::core::ControlId::TogglePlayerVolume);
+    const auto* click_thr = find_control(sys_layout, pulse::core::ControlId::ToggleClickThrough);
+    const auto* autostart = find_control(sys_layout, pulse::core::ControlId::ToggleAutostart);
+    const auto* close_tray_sys = find_control(sys_layout, pulse::core::ControlId::ToggleCloseToTray);
+    PULSE_EXPECT_TRUE(voice_filter != nullptr && player_vol != nullptr && click_thr != nullptr &&
+                      autostart != nullptr && close_tray_sys != nullptr);
+    PULSE_EXPECT_TRUE(close_tray_sys->rect.bottom() <= sys_layout.settings_popover.bottom());
+    PULSE_EXPECT_TRUE(!rects_overlap(voice_filter->rect, player_vol->rect));
+
+    const auto strip = pulse::core::compute_studio_layout(
+        pulse::core::kStripWidth, pulse::core::kStripHeight,
+        pulse::core::LayoutMode::TaskbarStrip, false, false, 0);
+    PULSE_EXPECT_TRUE(strip.album_art.w >= 24.0f);
+    PULSE_EXPECT_TRUE(strip.title_rect.w >= 110.0f);
+    PULSE_EXPECT_TRUE(!rects_overlap(strip.title_rect, strip.micro_spectrum));
+    PULSE_EXPECT_TRUE(!rects_overlap(strip.micro_spectrum, find_control(strip, pulse::core::ControlId::PrevTrack)->rect));
 
     const pulse::core::UiRect bar{100.0f, 20.0f, 200.0f, 14.0f};
     PULSE_EXPECT_NEAR(pulse::core::slider_ratio_from_x(bar, 50.0f), 0.0f, 1e-5);

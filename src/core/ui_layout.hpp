@@ -9,6 +9,7 @@ namespace pulse::core {
 enum class LayoutMode {
     StudioCard = 0,
     MiniTile = 1,
+    TaskbarStrip = 2,
 };
 
 enum class ControlId {
@@ -27,6 +28,8 @@ enum class ControlId {
     ModeWave,
     ModeOrb,
     ModeMirror,
+    ModeSparks,
+    ModeAura,
     MuteToggle,
     VolumeBar,
     Theme0,
@@ -34,8 +37,16 @@ enum class ControlId {
     Theme2,
     Theme3,
     Theme4,
+    SettingsTabAppearance,
+    SettingsTabSystem,
+    CycleWindowMode,
+    CycleBgOpacity,
     ToggleCloseToTray,
     ToggleVoiceFilter,
+    TogglePlayerVolume,
+    ToggleGlobalHotkeys,
+    ToggleClickThrough,
+    ToggleAutostart,
     DeviceItem0 = 100,
 };
 
@@ -91,6 +102,8 @@ constexpr float kDefaultStudioHeight = 258.0f;
 constexpr float kMiniTileCollapsedWidth = 84.0f;
 constexpr float kMiniTileExpandedWidth = 340.0f;
 constexpr float kMiniTileHeight = 94.0f;
+constexpr float kStripWidth = 360.0f;
+constexpr float kStripHeight = 44.0f;
 
 StudioLayout compute_studio_layout(float window_w,
                                    float window_h,
@@ -99,7 +112,8 @@ StudioLayout compute_studio_layout(float window_w,
                                    bool device_menu_open,
                                    std::size_t device_count,
                                    float expand_t = 0.0f,
-                                   bool anchor_right = false) noexcept;
+                                   bool anchor_right = false,
+                                   int settings_tab = 0) noexcept;
 
 ControlId hit_test_layout(const StudioLayout& layout, float px, float py) noexcept;
 
