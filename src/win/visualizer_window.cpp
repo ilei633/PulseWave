@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 namespace pulse::win {
@@ -33,6 +36,14 @@ constexpr int kMenuNextMode = 1004;
 constexpr int kMenuNextTheme = 1005;
 constexpr int kMenuExit = 1006;
 constexpr int kMenuVoiceFilter = 1007;
+constexpr int kMenuPlayerVolume = 1008;
+constexpr int kMenuClickThrough = 1009;
+
+constexpr int kHotkeyPlayPause = 1;
+constexpr int kHotkeyPrev = 2;
+constexpr int kHotkeyNext = 3;
+constexpr int kHotkeyToggleHide = 4;
+constexpr int kHotkeyClickThrough = 5;
 
 constexpr float kMinDragStudioW = 330.0f;
 constexpr float kMinDragStudioH = 175.0f;
@@ -99,15 +110,52 @@ const wchar_t* mode_label(VisualizerMode mode) noexcept {
     switch (mode) {
         case VisualizerMode::SpectrumBars:   return L"Спектр";
         case VisualizerMode::Waveform:       return L"Волна";
-        case VisualizerMode::RadialOrb:      return L"Кольцо";
-        case VisualizerMode::MirrorSpectrum: return L"Зеркало";
+        case VisualizerMode::RadialOrb:      return L"Круг";
+        case VisualizerMode::MirrorSpectrum: return L"Зерк.";
+        case VisualizerMode::Sparks:         return L"Искры";
+        case VisualizerMode::Aura:           return L"Аура";
     }
     return L"Спектр";
 }
 
 bool is_mode_control(ControlId id) noexcept {
     return id == ControlId::ModeSpectrum || id == ControlId::ModeWave ||
-           id == ControlId::ModeOrb || id == ControlId::ModeMirror;
+           id == ControlId::ModeOrb || id == ControlId::ModeMirror ||
+           id == ControlId::ModeSparks || id == ControlId::ModeAura;
+}
+
+std::filesystem::path config_file_path() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+    std::filesystem::path base;
+    if (len > 0 && len < MAX_PATH) {
+        base = std::filesystem::path(buf) / L"PulseWave";
+    } else {
+        wchar_t exe[MAX_PATH]{};
+        const DWORD elen = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        base = (elen > 0 ? std::filesystem::path(exe).parent_path() : std::filesystem::current_path()) / L"PulseWaveData";
+    }
+    return base / L"config.ini";
+}
+
+std::wstring current_exe_path() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return {};
+    return std::wstring(buf, len);
+}
+
+const wchar_t* layout_mode_label(LayoutMode mode) noexcept {
+    switch (mode) {
+        case LayoutMode::StudioCard:   return L"Режим: Карточка";
+        case LayoutMode::MiniTile:     return L"Режим: Плитка";
+        case LayoutMode::TaskbarStrip: return L"Режим: Полоска";
+    }
+    return L"Режим: Карточка";
+}
+
+int opacity_percent_step(float bg_opacity) noexcept {
+    return static_cast<int>(std::lround(std::clamp(bg_opacity, 0.45f, 1.0f) * 100.0f));
 }
 
 }  // namespace
@@ -207,14 +255,39 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
     wc.lpszClassName = kWindowClassName;
     RegisterClassExW(&wc);
 
+    load_settings();
+    autostart_cached_ = is_autostart_enabled();
+
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const UINT sys_dpi = GetDpiForSystem();
     dpi_ = sys_dpi > 0 ? sys_dpi : 96;
-    const int init_w = dip_to_px(studio_width_dip_);
-    const int init_h = dip_to_px(studio_height_dip_);
-    const int pos_x = work.left + ((work.right - work.left) - init_w) / 2;
-    const int pos_y = work.top + ((work.bottom - work.top) - init_h) / 2;
+
+    float init_w_dip = studio_width_dip_;
+    float init_h_dip = studio_height_dip_;
+    if (layout_mode_ == LayoutMode::MiniTile) {
+        init_w_dip = pulse::core::kMiniTileCollapsedWidth;
+        init_h_dip = pulse::core::kMiniTileHeight;
+    } else if (layout_mode_ == LayoutMode::TaskbarStrip) {
+        init_w_dip = pulse::core::kStripWidth;
+        init_h_dip = pulse::core::kStripHeight;
+    }
+    const int init_w = dip_to_px(init_w_dip);
+    const int init_h = dip_to_px(init_h_dip);
+
+    int pos_x = work.left + ((work.right - work.left) - init_w) / 2;
+    int pos_y = work.top + ((work.bottom - work.top) - init_h) / 2;
+    if (saved_has_pos_) {
+        MONITORINFO mi{sizeof(mi)};
+        const POINT saved_pt{saved_win_x_ + init_w / 2, saved_win_y_ + init_h / 2};
+        HMONITOR mon = MonitorFromPoint(saved_pt, MONITOR_DEFAULTTONEAREST);
+        RECT bounds = work;
+        if (GetMonitorInfoW(mon, &mi)) {
+            bounds = mi.rcWork;
+        }
+        pos_x = std::clamp<int>(saved_win_x_, bounds.left, std::max<int>(bounds.left, bounds.right - init_w));
+        pos_y = std::clamp<int>(saved_win_y_, bounds.top, std::max<int>(bounds.top, bounds.bottom - init_h));
+    }
 
     hwnd_ = CreateWindowExW(
         WS_EX_APPWINDOW | WS_EX_LAYERED,
@@ -231,10 +304,22 @@ bool VisualizerWindow::create(HINSTANCE hinstance, int n_cmd_show) {
     dpi_ = GetDpiForWindow(hwnd_);
     if (dpi_ == 0) dpi_ = 96;
 
+    // Apply frame change immediately so WM_NCCALCSIZE(TRUE) strips non-client borders and client == 460x258
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
     // Initialize offscreen layered surface at alpha=0 before showing so corners are transparent and fade-in is smooth
     constexpr DWORD kDwmWindowCornerPref = 33;
     constexpr DWORD kDwmDoNotRound = 1;
     DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPref, &kDwmDoNotRound, sizeof(kDwmDoNotRound));
+
+    if (always_on_top_) {
+        set_always_on_top(true);
+    }
+    if (layout_mode_ == LayoutMode::MiniTile) {
+        update_tile_anchor_from_screen();
+    }
+    update_global_hotkeys();
 
     window_alpha_ = 0.0f;
     applied_alpha_byte_ = 0;
@@ -297,6 +382,11 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 const int h = dip_to_px(pulse::core::kMiniTileHeight);
                 mmi->ptMinTrackSize = {min_w, h};
                 mmi->ptMaxTrackSize = {max_w, h};
+            } else if (layout_mode_ == LayoutMode::TaskbarStrip) {
+                const int w = dip_to_px(pulse::core::kStripWidth);
+                const int h = dip_to_px(pulse::core::kStripHeight);
+                mmi->ptMinTrackSize = {w, h};
+                mmi->ptMaxTrackSize = {w, h};
             } else {
                 mmi->ptMinTrackSize = {dip_to_px(kMinDragStudioW), dip_to_px(kMinDragStudioH)};
                 mmi->ptMaxTrackSize = {dip_to_px(kMaxStudioWidthDip), dip_to_px(kMaxStudioHeightDip)};
@@ -339,6 +429,7 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             } else if (layout_mode_ == LayoutMode::MiniTile) {
                 update_tile_anchor_from_screen();
             }
+            save_settings();
             return 0;
 
         case WM_TIMER:
@@ -360,10 +451,17 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE: {
             const UINT pw = LOWORD(lp);
             const UINT ph = HIWORD(lp);
-            if (pw > 0 && ph > 0) {
+            if (pw > 0 && ph > 0 && !IsIconic(hwnd_)) {
                 if (layout_mode_ == LayoutMode::StudioCard) {
-                    studio_width_dip_ = px_to_dip(static_cast<int>(pw));
-                    studio_height_dip_ = px_to_dip(static_cast<int>(ph));
+                    RECT wr{};
+                    const int w_px = (GetWindowRect(hwnd_, &wr) && (wr.right - wr.left) > 0)
+                        ? (wr.right - wr.left)
+                        : static_cast<int>(pw);
+                    const int h_px = (wr.bottom - wr.top) > 0
+                        ? (wr.bottom - wr.top)
+                        : static_cast<int>(ph);
+                    studio_width_dip_ = px_to_dip(w_px);
+                    studio_height_dip_ = px_to_dip(h_px);
                     if (!pulse::core::should_collapse_to_mini_tile(studio_width_dip_, studio_height_dip_)) {
                         restore_studio_w_dip_ = studio_width_dip_;
                         restore_studio_h_dip_ = studio_height_dip_;
@@ -526,6 +624,7 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 if (layout_mode_ == LayoutMode::MiniTile) {
                     update_tile_anchor_from_screen();
                 }
+                save_settings();
                 return 0;
             }
 
@@ -598,13 +697,13 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 case '2': mode_ = VisualizerMode::Waveform; break;
                 case '3': mode_ = VisualizerMode::RadialOrb; break;
                 case '4': mode_ = VisualizerMode::MirrorSpectrum; break;
+                case '5': mode_ = VisualizerMode::Sparks; break;
+                case '6': mode_ = VisualizerMode::Aura; break;
                 case 'T': cycle_theme(); break;
                 case 'P': set_always_on_top(!always_on_top_); break;
                 case 'M': capture_.toggle_mute(); break;
                 case 'C':
-                    switch_layout_mode(layout_mode_ == LayoutMode::StudioCard
-                                           ? LayoutMode::MiniTile
-                                           : LayoutMode::StudioCard);
+                    cycle_window_mode();
                     break;
                 case VK_SPACE:
                     smtc_.send_command(SmtcClient::CommandType::TogglePlayPause);
@@ -627,8 +726,24 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
                 default:
                     return 0;
             }
+            save_settings();
             if (!hidden_to_tray_) {
                 on_render();
+            }
+            return 0;
+
+        case WM_HOTKEY:
+            switch (static_cast<int>(wp)) {
+                case kHotkeyPlayPause:    smtc_.send_command(SmtcClient::CommandType::TogglePlayPause); break;
+                case kHotkeyPrev:         smtc_.send_command(SmtcClient::CommandType::PreviousTrack); break;
+                case kHotkeyNext:         smtc_.send_command(SmtcClient::CommandType::NextTrack); break;
+                case kHotkeyToggleHide:   toggle_visibility(); break;
+                case kHotkeyClickThrough:
+                    set_click_through(!click_through_);
+                    save_settings();
+                    if (!hidden_to_tray_) on_render();
+                    break;
+                default: break;
             }
             return 0;
 
@@ -643,16 +758,26 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND:
             switch (LOWORD(wp)) {
                 case kMenuShowHide:    toggle_visibility(); break;
-                case kMenuAlwaysOnTop: set_always_on_top(!always_on_top_); break;
+                case kMenuAlwaysOnTop: set_always_on_top(!always_on_top_); save_settings(); break;
                 case kMenuDock:
-                    switch_layout_mode(layout_mode_ == LayoutMode::StudioCard
-                                           ? LayoutMode::MiniTile
-                                           : LayoutMode::StudioCard);
+                    cycle_window_mode();
+                    save_settings();
                     break;
-                case kMenuNextMode:  cycle_mode(); on_render(); break;
-                case kMenuNextTheme: cycle_theme(); on_render(); break;
+                case kMenuNextMode:  cycle_mode(); save_settings(); on_render(); break;
+                case kMenuNextTheme: cycle_theme(); save_settings(); on_render(); break;
                 case kMenuVoiceFilter:
                     capture_.set_voice_filter_enabled(!capture_.voice_filter_enabled());
+                    save_settings();
+                    on_render();
+                    break;
+                case kMenuPlayerVolume:
+                    capture_.set_player_volume_only(!capture_.player_volume_only());
+                    save_settings();
+                    on_render();
+                    break;
+                case kMenuClickThrough:
+                    set_click_through(!click_through_);
+                    save_settings();
                     on_render();
                     break;
                 case kMenuExit:      DestroyWindow(hwnd_); break;
@@ -669,7 +794,12 @@ LRESULT VisualizerWindow::wnd_proc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
+            save_settings();
+            for (int hk = 1; hk <= 5; ++hk) {
+                UnregisterHotKey(hwnd_, hk);
+            }
             KillTimer(hwnd_, kTimerIdRender);
+            hwnd_ = nullptr;
             PostQuitMessage(0);
             return 0;
     }
@@ -773,13 +903,16 @@ void VisualizerWindow::rebuild_layout() {
         w = pulse::core::kMiniTileCollapsedWidth +
             (pulse::core::kMiniTileExpandedWidth - pulse::core::kMiniTileCollapsedWidth) * eased;
         h = pulse::core::kMiniTileHeight;
+    } else if (layout_mode_ == LayoutMode::TaskbarStrip) {
+        w = pulse::core::kStripWidth;
+        h = pulse::core::kStripHeight;
     } else if (hwnd_ && GetClientRect(hwnd_, &rc) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
         w = px_to_dip(rc.right - rc.left);
         h = px_to_dip(rc.bottom - rc.top);
     }
     layout_ = pulse::core::compute_studio_layout(
         w, h, layout_mode_, settings_open_, device_menu_open_,
-        cached_devices_.size(), eased, tile_anchor_right_);
+        cached_devices_.size(), eased, tile_anchor_right_, settings_tab_);
 }
 
 void VisualizerWindow::update_tile_anchor_from_screen() {
@@ -849,6 +982,19 @@ void VisualizerWindow::switch_layout_mode(LayoutMode next_mode) {
         const int h_px = dip_to_px(pulse::core::kMiniTileHeight);
         SetWindowPos(hwnd_, nullptr, rc.left, rc.top, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
         update_tile_anchor_from_screen();
+    } else if (layout_mode_ == LayoutMode::TaskbarStrip) {
+        tile_expand_t_ = 0.0f;
+        tile_hover_want_ = false;
+        const int w_px = dip_to_px(pulse::core::kStripWidth);
+        const int h_px = dip_to_px(pulse::core::kStripHeight);
+        int nx = tile_anchor_right_ ? (rc.right - w_px) : rc.left;
+        int ny = rc.top;
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+            nx = std::clamp<int>(nx, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - w_px));
+            ny = std::clamp<int>(ny, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - h_px));
+        }
+        SetWindowPos(hwnd_, nullptr, nx, ny, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
         studio_width_dip_ = std::max(400.0f, restore_studio_w_dip_);
         studio_height_dip_ = std::max(220.0f, restore_studio_h_dip_);
@@ -873,8 +1019,171 @@ void VisualizerWindow::switch_layout_mode(LayoutMode next_mode) {
 
 void VisualizerWindow::set_always_on_top(bool enabled) {
     always_on_top_ = enabled;
-    SetWindowPos(hwnd_, always_on_top_ ? HWND_TOPMOST : HWND_NOTOPMOST,
-                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hwnd_) {
+        SetWindowPos(hwnd_, always_on_top_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+void VisualizerWindow::set_click_through(bool enabled) {
+    click_through_ = enabled;
+    if (!hwnd_) return;
+    if (click_through_) {
+        settings_open_ = false;
+        device_menu_open_ = false;
+        if (!always_on_top_) {
+            set_always_on_top(true);
+        }
+    }
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (click_through_) {
+        ex |= WS_EX_TRANSPARENT;
+    } else {
+        ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    }
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    rebuild_layout();
+}
+
+void VisualizerWindow::update_global_hotkeys() {
+    if (!hwnd_) return;
+    for (int id = 1; id <= 5; ++id) {
+        UnregisterHotKey(hwnd_, id);
+    }
+    if (!global_hotkeys_enabled_) {
+        return;
+    }
+    constexpr UINT kMod = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    RegisterHotKey(hwnd_, kHotkeyPlayPause, kMod, VK_SPACE);
+    RegisterHotKey(hwnd_, kHotkeyPrev, kMod, VK_LEFT);
+    RegisterHotKey(hwnd_, kHotkeyNext, kMod, VK_RIGHT);
+    RegisterHotKey(hwnd_, kHotkeyToggleHide, kMod, 'H');
+    RegisterHotKey(hwnd_, kHotkeyClickThrough, kMod, 'O');
+}
+
+void VisualizerWindow::load_settings() {
+    const std::filesystem::path path = config_file_path();
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const pulse::core::AppConfig cfg = pulse::core::parse_config(ss.str());
+
+    theme_index_ = static_cast<std::size_t>(cfg.theme_index);
+    mode_ = static_cast<VisualizerMode>(cfg.visualizer_mode);
+    layout_mode_ = static_cast<LayoutMode>(cfg.layout_mode);
+    studio_width_dip_ = cfg.studio_width;
+    studio_height_dip_ = cfg.studio_height;
+    restore_studio_w_dip_ = cfg.studio_width;
+    restore_studio_h_dip_ = cfg.studio_height;
+    saved_has_pos_ = cfg.has_position;
+    saved_win_x_ = cfg.window_x;
+    saved_win_y_ = cfg.window_y;
+    always_on_top_ = cfg.always_on_top;
+    close_to_tray_ = cfg.close_to_tray;
+    capture_.set_voice_filter_enabled(cfg.voice_filter_enabled);
+    capture_.set_player_volume_only(cfg.player_volume_only);
+    global_hotkeys_enabled_ = cfg.global_hotkeys_enabled;
+    bg_opacity_ = cfg.bg_opacity;
+}
+
+void VisualizerWindow::save_settings() const {
+    pulse::core::AppConfig cfg{};
+    cfg.theme_index = static_cast<int>(theme_index_);
+    cfg.visualizer_mode = static_cast<int>(mode_);
+    cfg.layout_mode = static_cast<int>(layout_mode_);
+    cfg.studio_width = restore_studio_w_dip_;
+    cfg.studio_height = restore_studio_h_dip_;
+    if (hwnd_ && IsWindow(hwnd_) && !IsIconic(hwnd_)) {
+        RECT rc{};
+        if (GetWindowRect(hwnd_, &rc)) {
+            cfg.has_position = true;
+            if (layout_mode_ == LayoutMode::MiniTile && tile_anchor_right_) {
+                cfg.window_x = tile_anchor_x_px_ - dip_to_px(pulse::core::kMiniTileCollapsedWidth);
+            } else {
+                cfg.window_x = rc.left;
+            }
+            cfg.window_y = rc.top;
+        }
+    } else if (saved_has_pos_) {
+        cfg.has_position = true;
+        cfg.window_x = saved_win_x_;
+        cfg.window_y = saved_win_y_;
+    }
+    cfg.always_on_top = always_on_top_;
+    cfg.close_to_tray = close_to_tray_;
+    cfg.voice_filter_enabled = capture_.voice_filter_enabled();
+    cfg.player_volume_only = capture_.player_volume_only();
+    cfg.global_hotkeys_enabled = global_hotkeys_enabled_;
+    cfg.click_through = false;
+    cfg.bg_opacity = bg_opacity_;
+
+    const std::filesystem::path path = config_file_path();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        const std::string data = pulse::core::serialize_config(cfg);
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+}
+
+bool VisualizerWindow::is_autostart_enabled() const {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD size = 0;
+    const LONG rc = RegQueryValueExW(key, L"PulseWave", nullptr, &type, nullptr, &size);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > 2;
+}
+
+void VisualizerWindow::set_autostart_enabled(bool enabled) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE | KEY_READ, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    if (enabled) {
+        const std::wstring exe = current_exe_path();
+        if (!exe.empty()) {
+            const std::wstring cmd = L"\"" + exe + L"\"";
+            const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+            RegSetValueExW(key, L"PulseWave", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+        }
+    } else {
+        RegDeleteValueW(key, L"PulseWave");
+    }
+    RegCloseKey(key);
+    autostart_cached_ = is_autostart_enabled();
+}
+
+void VisualizerWindow::cycle_window_mode() {
+    switch (layout_mode_) {
+        case LayoutMode::StudioCard:   switch_layout_mode(LayoutMode::MiniTile); break;
+        case LayoutMode::MiniTile:     switch_layout_mode(LayoutMode::TaskbarStrip); break;
+        case LayoutMode::TaskbarStrip: switch_layout_mode(LayoutMode::StudioCard); break;
+    }
+}
+
+void VisualizerWindow::cycle_bg_opacity() {
+    if (bg_opacity_ > 0.90f) {
+        bg_opacity_ = 0.80f;
+    } else if (bg_opacity_ > 0.70f) {
+        bg_opacity_ = 0.62f;
+    } else {
+        bg_opacity_ = 0.98f;
+    }
 }
 
 void VisualizerWindow::toggle_visibility() {
@@ -892,7 +1201,7 @@ void VisualizerWindow::toggle_visibility() {
 }
 
 void VisualizerWindow::cycle_mode() {
-    const int next = (static_cast<int>(mode_) + 1) % 4;
+    const int next = (static_cast<int>(mode_) + 1) % 6;
     mode_ = static_cast<VisualizerMode>(next);
 }
 
@@ -932,10 +1241,10 @@ void VisualizerWindow::handle_control_click(ControlId id, float) {
         case ControlId::Close:
             if (close_to_tray_) {
                 toggle_visibility();
-            } else {
-                DestroyWindow(hwnd_);
+                break;
             }
-            break;
+            DestroyWindow(hwnd_);
+            return;
         case ControlId::PrevTrack:
             smtc_.send_command(SmtcClient::CommandType::PreviousTrack);
             break;
@@ -949,6 +1258,8 @@ void VisualizerWindow::handle_control_click(ControlId id, float) {
         case ControlId::ModeWave:     mode_ = VisualizerMode::Waveform; break;
         case ControlId::ModeOrb:      mode_ = VisualizerMode::RadialOrb; break;
         case ControlId::ModeMirror:   mode_ = VisualizerMode::MirrorSpectrum; break;
+        case ControlId::ModeSparks:   mode_ = VisualizerMode::Sparks; break;
+        case ControlId::ModeAura:     mode_ = VisualizerMode::Aura; break;
         case ControlId::MuteToggle:
             capture_.toggle_mute();
             break;
@@ -957,11 +1268,39 @@ void VisualizerWindow::handle_control_click(ControlId id, float) {
         case ControlId::Theme2: theme_index_ = 2; break;
         case ControlId::Theme3: theme_index_ = 3; break;
         case ControlId::Theme4: theme_index_ = 4; break;
+        case ControlId::SettingsTabAppearance:
+            settings_tab_ = 0;
+            rebuild_layout();
+            return;
+        case ControlId::SettingsTabSystem:
+            settings_tab_ = 1;
+            autostart_cached_ = is_autostart_enabled();
+            rebuild_layout();
+            return;
+        case ControlId::CycleWindowMode:
+            cycle_window_mode();
+            break;
+        case ControlId::CycleBgOpacity:
+            cycle_bg_opacity();
+            break;
         case ControlId::ToggleCloseToTray:
             close_to_tray_ = !close_to_tray_;
             break;
         case ControlId::ToggleVoiceFilter:
             capture_.set_voice_filter_enabled(!capture_.voice_filter_enabled());
+            break;
+        case ControlId::TogglePlayerVolume:
+            capture_.set_player_volume_only(!capture_.player_volume_only());
+            break;
+        case ControlId::ToggleGlobalHotkeys:
+            global_hotkeys_enabled_ = !global_hotkeys_enabled_;
+            update_global_hotkeys();
+            break;
+        case ControlId::ToggleClickThrough:
+            set_click_through(!click_through_);
+            break;
+        case ControlId::ToggleAutostart:
+            set_autostart_enabled(!autostart_cached_);
             break;
         default: {
             const int raw = static_cast<int>(id);
@@ -977,6 +1316,7 @@ void VisualizerWindow::handle_control_click(ControlId id, float) {
             break;
         }
     }
+    save_settings();
 }
 
 void VisualizerWindow::show_tray_menu() {
@@ -987,12 +1327,15 @@ void VisualizerWindow::show_tray_menu() {
                 hidden_to_tray_ ? L"Показать PulseWave" : L"Свернуть в трей");
     AppendMenuW(menu, MF_STRING | (always_on_top_ ? MF_CHECKED : 0),
                 kMenuAlwaysOnTop, L"Поверх всех окон [P]");
-    AppendMenuW(menu, MF_STRING | (layout_mode_ == LayoutMode::MiniTile ? MF_CHECKED : 0),
-                kMenuDock, L"Мини-плитка (квадрат) [C]");
+    AppendMenuW(menu, MF_STRING, kMenuDock, layout_mode_label(layout_mode_));
+    AppendMenuW(menu, MF_STRING | (click_through_ ? MF_CHECKED : 0),
+                kMenuClickThrough, L"Клик-сквозь [Ctrl+Alt+O]");
     AppendMenuW(menu, MF_STRING | (capture_.voice_filter_enabled() ? MF_CHECKED : 0),
                 kMenuVoiceFilter, L"Только музыка (без Discord)");
+    AppendMenuW(menu, MF_STRING | (capture_.player_volume_only() ? MF_CHECKED : 0),
+                kMenuPlayerVolume, L"Громкость только плеера");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuNextMode, L"Сменить режим [1-4]");
+    AppendMenuW(menu, MF_STRING, kMenuNextMode, L"Сменить режим [1-6]");
     AppendMenuW(menu, MF_STRING, kMenuNextTheme, L"Сменить тему [T]");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"Выход");
@@ -1074,9 +1417,44 @@ void VisualizerWindow::on_tick() {
     }
     analyzer_.update(dt);
 
+    marquee_time_ += dt;
+
     for (std::size_t i = 0; i < ambient_bands_.size(); ++i) {
         const float phase = static_cast<float>(i) * 0.22f - elapsed_time_ * 1.8f;
         ambient_bands_[i] = std::max(0.025f, 0.045f + 0.03f * std::sin(phase));
+    }
+
+    // Update audio-reactive sparks particles in normalized [0..1] canvas coordinates
+    if (mode_ == VisualizerMode::Sparks) {
+        auto next_rand = [&]() -> float {
+            spark_rng_ = spark_rng_ * 1664525u + 1013904223u;
+            return static_cast<float>((spark_rng_ >> 8) & 0xFFFFu) / 65535.0f;
+        };
+        for (auto it = sparks_.begin(); it != sparks_.end();) {
+            it->life += dt;
+            if (it->life >= it->max_life || it->y < -0.05f) {
+                it = sparks_.erase(it);
+            } else {
+                it->x += it->vx * dt;
+                it->y += it->vy * dt;
+                it->vy -= 0.14f * dt;
+                ++it;
+            }
+        }
+        const bool live_now = analyzer_.is_active();
+        const float energy = live_now ? std::max(analyzer_.beat_pulse(), analyzer_.bass_energy()) : 0.08f;
+        const int spawn_count = (live_now && energy > 0.22f) ? (energy > 0.65f ? 3 : 2) : ((sparks_.size() < 8) ? 1 : 0);
+        for (int s = 0; s < spawn_count && sparks_.size() < 56; ++s) {
+            SparkParticle p{};
+            p.x = 0.08f + next_rand() * 0.84f;
+            p.y = 0.94f;
+            p.vx = (next_rand() - 0.5f) * 0.24f;
+            p.vy = -(0.22f + energy * 0.55f + next_rand() * 0.22f);
+            p.max_life = 0.65f + next_rand() * 0.65f;
+            p.radius = 1.6f + energy * 2.4f + next_rand() * 1.4f;
+            p.color_t = next_rand();
+            sparks_.push_back(p);
+        }
     }
 
     if (!hidden_to_tray_ && !resized_this_tick) {
@@ -1183,6 +1561,10 @@ void VisualizerWindow::on_render() {
     }
 
     const MediaSnapshot snap = smtc_.snapshot();
+    if (snap.title != last_marquee_track_) {
+        last_marquee_track_ = snap.title;
+        marquee_time_ = 0.0f;
+    }
     update_cover_bitmap(snap);
     update_smooth_theme(last_dt_, snap);
 
@@ -1191,6 +1573,8 @@ void VisualizerWindow::on_render() {
 
     if (layout_mode_ == LayoutMode::MiniTile) {
         draw_mini_tile(snap);
+    } else if (layout_mode_ == LayoutMode::TaskbarStrip) {
+        draw_taskbar_strip(snap);
     } else {
         draw_top_chrome(snap);
         draw_player_row(snap);
@@ -1223,12 +1607,42 @@ void VisualizerWindow::on_render() {
 
 void VisualizerWindow::draw_shell(float w, float h) {
     render_target_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    const float rad = (layout_mode_ == LayoutMode::TaskbarStrip) ? 11.0f : 14.0f;
     const D2D1_ROUNDED_RECT shell_rr = D2D1::RoundedRect(
-        D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 14.0f, 14.0f);
-    brush_->SetColor(to_d2d(active_theme_.background, 1.0f));
+        D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), rad, rad);
+    brush_->SetColor(to_d2d(active_theme_.background, std::clamp(bg_opacity_, 0.45f, 1.0f)));
     render_target_->FillRoundedRectangle(shell_rr, brush_.Get());
-    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    brush_->SetColor(click_through_ ? to_d2d(active_theme_.primary, 0.65f) : to_d2d(active_theme_.border, 1.0f));
     render_target_->DrawRoundedRectangle(shell_rr, brush_.Get(), 1.0f);
+}
+
+void VisualizerWindow::draw_marquee_text(IDWriteTextFormat* fmt,
+                                         const std::wstring& text,
+                                         const UiRect& rect,
+                                         const D2D1_COLOR_F& color,
+                                         bool center_short) {
+    if (!fmt || rect.empty() || text.empty()) return;
+    brush_->SetColor(color);
+
+    ComPtr<IDWriteTextLayout> tl;
+    if (dwrite_factory_ && SUCCEEDED(dwrite_factory_->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), fmt, 2400.0f, rect.h, &tl)) && tl) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(tl->GetMetrics(&metrics)) && metrics.widthIncludingTrailingWhitespace > rect.w + 1.0f) {
+            tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            tl->SetTrimming(nullptr, nullptr);
+            const float offset = pulse::core::compute_marquee_offset(
+                metrics.widthIncludingTrailingWhitespace, rect.w, marquee_time_);
+            const float dy = std::max(0.0f, (rect.h - metrics.height) * 0.5f);
+            render_target_->PushAxisAlignedClip(to_rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            render_target_->DrawTextLayout(
+                D2D1::Point2F(rect.x - offset, rect.y + dy), tl.Get(), brush_.Get());
+            render_target_->PopAxisAlignedClip();
+            return;
+        }
+    }
+    (void)center_short;
+    render_target_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt, to_rect(rect), brush_.Get());
 }
 
 void VisualizerWindow::draw_top_chrome(const MediaSnapshot& snap) {
@@ -1339,16 +1753,10 @@ void VisualizerWindow::draw_player_row(const MediaSnapshot& snap) {
         snap.title, snap.artist, snap.album, snap.app_id);
 
     if (font_title_) {
-        brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
-        render_target_->DrawTextW(
-            formatted.primary.c_str(), static_cast<UINT32>(formatted.primary.size()),
-            font_title_.Get(), to_rect(layout_.title_rect), brush_.Get());
+        draw_marquee_text(font_title_.Get(), formatted.primary, layout_.title_rect, to_d2d(active_theme_.text_primary, 1.0f));
     }
     if (font_artist_) {
-        brush_->SetColor(to_d2d(active_theme_.text_secondary, 1.0f));
-        render_target_->DrawTextW(
-            formatted.secondary.c_str(), static_cast<UINT32>(formatted.secondary.size()),
-            font_artist_.Get(), to_rect(layout_.artist_rect), brush_.Get());
+        draw_marquee_text(font_artist_.Get(), formatted.secondary, layout_.artist_rect, to_d2d(active_theme_.text_secondary, 1.0f));
     }
 
     const std::int64_t dur = std::max<std::int64_t>(0, snap.duration_seconds);
@@ -1408,7 +1816,7 @@ void VisualizerWindow::draw_player_row(const MediaSnapshot& snap) {
 
 void VisualizerWindow::draw_visualizer_canvas() {
     const D2D1_RECT_F rc = to_rect(layout_.visualizer_canvas);
-    brush_->SetColor(to_d2d(active_theme_.canvas, 1.0f));
+    brush_->SetColor(to_d2d(active_theme_.canvas, std::clamp(bg_opacity_ + 0.04f, 0.52f, 1.0f)));
     render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 10.0f, 10.0f), brush_.Get());
     brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
     render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 10.0f, 10.0f), brush_.Get(), 1.0f);
@@ -1419,6 +1827,8 @@ void VisualizerWindow::draw_visualizer_canvas() {
         case VisualizerMode::Waveform:       draw_waveform(inner); break;
         case VisualizerMode::RadialOrb:      draw_radial_orb(inner); break;
         case VisualizerMode::MirrorSpectrum: draw_mirror_spectrum(inner); break;
+        case VisualizerMode::Sparks:         draw_sparks(inner); break;
+        case VisualizerMode::Aura:           draw_aura(inner); break;
     }
 }
 
@@ -1568,18 +1978,105 @@ void VisualizerWindow::draw_mirror_spectrum(const D2D1_RECT_F& area) {
     }
 }
 
+void VisualizerWindow::draw_sparks(const D2D1_RECT_F& area) {
+    const bool live = analyzer_.is_active();
+    const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
+    const float aw = area.right - area.left;
+    const float ah = area.bottom - area.top;
+
+    // Subtle low glow horizon bars
+    if (!bands.empty()) {
+        const std::size_t n = std::min<std::size_t>(24, bands.size());
+        const float slot_w = aw / static_cast<float>(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = std::clamp(bands[(i * bands.size()) / n], 0.02f, 1.0f);
+            const float bh = std::max(2.0f, v * ah * 0.36f);
+            const float x0 = area.left + static_cast<float>(i) * slot_w + 2.0f;
+            brush_->SetColor(to_d2d(active_theme_.primary, live ? 0.28f : 0.14f));
+            render_target_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(x0, area.bottom - bh, x0 + std::max(2.0f, slot_w - 4.0f), area.bottom), 2.0f, 2.0f),
+                brush_.Get());
+        }
+    }
+
+    for (const auto& p : sparks_) {
+        const float life_frac = std::clamp(p.life / std::max(0.1f, p.max_life), 0.0f, 1.0f);
+        const float fade = (1.0f - life_frac) * (live ? 0.95f : 0.45f);
+        const float px = area.left + p.x * aw;
+        const float py = area.top + p.y * ah;
+        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, p.color_t);
+        brush_->SetColor(to_d2d(col, fade * 0.28f));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), p.radius * 2.1f, p.radius * 2.1f), brush_.Get());
+        brush_->SetColor(to_d2d(col, fade));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), p.radius, p.radius), brush_.Get());
+    }
+}
+
+void VisualizerWindow::draw_aura(const D2D1_RECT_F& area) {
+    const bool live = analyzer_.is_active();
+    const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
+    const float aw = area.right - area.left;
+    const float ah = area.bottom - area.top;
+    const float cx = 0.5f * (area.left + area.right);
+    const float cy = 0.5f * (area.top + area.bottom);
+
+    const float bass = live ? std::clamp(analyzer_.bass_energy(), 0.05f, 1.0f) : 0.14f;
+    const float pulse = live ? analyzer_.beat_pulse() : 0.05f;
+    const float rms = live ? std::clamp(analyzer_.rms_level(), 0.05f, 1.0f) : 0.12f;
+
+    // Nested concentric harmonic rings pulsing smoothly around center
+    for (int ring = 3; ring >= 0; --ring) {
+        const float f = static_cast<float>(ring) / 3.0f;
+        const float breath = 0.5f + 0.5f * std::sin(elapsed_time_ * (1.8f + f) - static_cast<float>(ring) * 0.9f);
+        const float rx = aw * (0.14f + 0.11f * static_cast<float>(ring) + 0.07f * bass + 0.02f * breath);
+        const float ry = ah * (0.20f + 0.13f * static_cast<float>(ring) + 0.09f * (rms + pulse * 0.4f));
+        const pulse::core::ColorRgb col = pulse::core::lerp_color(active_theme_.primary, active_theme_.secondary, f);
+        brush_->SetColor(to_d2d(col, (live ? (0.42f - 0.07f * ring) : 0.16f)));
+        render_target_->DrawEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy), std::min(aw * 0.48f, rx), std::min(ah * 0.48f, ry)),
+            brush_.Get(), ring == 0 ? 2.4f : 1.6f);
+    }
+
+    // Center harmonic ribbon wave
+    if (!bands.empty()) {
+        ComPtr<ID2D1PathGeometry> path;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+            constexpr std::size_t kPts = 48;
+            auto y_at = [&](std::size_t i) -> float {
+                const float t = static_cast<float>(i) / static_cast<float>(kPts - 1);
+                const float env = std::sin(t * 3.14159265f);
+                const float b = bands[(i * bands.size()) / kPts];
+                const float osc = std::sin(t * 10.0f - elapsed_time_ * 4.2f);
+                return cy + osc * env * (0.12f + b * 0.72f) * ah * 0.46f;
+            };
+            sink->BeginFigure(D2D1::Point2F(area.left, y_at(0)), D2D1_FIGURE_BEGIN_HOLLOW);
+            for (std::size_t i = 1; i < kPts; ++i) {
+                const float t = static_cast<float>(i) / static_cast<float>(kPts - 1);
+                sink->AddLine(D2D1::Point2F(area.left + t * aw, y_at(i)));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            brush_->SetColor(to_d2d(active_theme_.primary, live ? 0.90f : 0.35f));
+            render_target_->DrawGeometry(path.Get(), brush_.Get(), 2.2f);
+        }
+    }
+}
+
 void VisualizerWindow::draw_footer_controls() {
     const D2D1_RECT_F seg_rc = to_rect(layout_.mode_group_rect);
-    brush_->SetColor(to_d2d(active_theme_.canvas, 1.0f));
+    brush_->SetColor(to_d2d(active_theme_.canvas, std::clamp(bg_opacity_ + 0.04f, 0.52f, 1.0f)));
     render_target_->FillRoundedRectangle(D2D1::RoundedRect(seg_rc, 8.0f, 8.0f), brush_.Get());
     brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
     render_target_->DrawRoundedRectangle(D2D1::RoundedRect(seg_rc, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
-    const std::array<std::pair<ControlId, VisualizerMode>, 4> tabs{{
+    const std::array<std::pair<ControlId, VisualizerMode>, 6> tabs{{
         {ControlId::ModeSpectrum, VisualizerMode::SpectrumBars},
         {ControlId::ModeWave, VisualizerMode::Waveform},
         {ControlId::ModeOrb, VisualizerMode::RadialOrb},
         {ControlId::ModeMirror, VisualizerMode::MirrorSpectrum},
+        {ControlId::ModeSparks, VisualizerMode::Sparks},
+        {ControlId::ModeAura, VisualizerMode::Aura},
     }};
 
     for (const auto& box : layout_.hit_boxes) {
@@ -1623,7 +2120,7 @@ void VisualizerWindow::draw_footer_controls() {
 
     const float fill_x = layout_.volume_bar.x + layout_.volume_bar.w * vol;
     if (fill_x > layout_.volume_bar.x + 1.0f) {
-        brush_->SetColor(to_d2d(active_theme_.text_primary, 1.0f));
+        brush_->SetColor(to_d2d(capture_.is_controlling_player_volume() ? active_theme_.primary : active_theme_.text_primary, 1.0f));
         render_target_->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(layout_.volume_bar.x, vy - 2.0f, fill_x, vy + 2.0f), 2.0f, 2.0f),
             brush_.Get());
@@ -1699,16 +2196,14 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
     // Collapsed bottom song title (always crisp below cover when collapsed, or cleanly crossfaded when expanded)
     const float tile_title_alpha = 1.0f - layout_.drawer_alpha;
     if (tile_title_alpha > 0.02f && font_caption_center_) {
-        const D2D1_RECT_F collapsed_title_rc{
+        const UiRect collapsed_title_rc{
             layout_.tile_card.x + 6.0f,
             art_rc.bottom + 2.0f,
-            layout_.tile_card.right() - 6.0f,
-            layout_.tile_card.bottom() - 4.0f,
+            layout_.tile_card.w - 12.0f,
+            layout_.tile_card.bottom() - art_rc.bottom - 6.0f,
         };
-        brush_->SetColor(to_d2d(active_theme_.text_primary, tile_title_alpha));
-        render_target_->DrawTextW(
-            formatted.primary.c_str(), static_cast<UINT32>(formatted.primary.size()),
-            font_caption_center_.Get(), collapsed_title_rc, brush_.Get());
+        draw_marquee_text(font_caption_center_.Get(), formatted.primary, collapsed_title_rc,
+                          to_d2d(active_theme_.text_primary, tile_title_alpha), true);
     }
 
     // Expanded drawer UI
@@ -1723,14 +2218,12 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
     render_target_->DrawLine(D2D1::Point2F(div_x, 12.0f), D2D1::Point2F(div_x, layout_.height - 12.0f), brush_.Get(), 1.0f);
 
     if (font_title_) {
-        brush_->SetColor(to_d2d(active_theme_.text_primary, da));
-        render_target_->DrawTextW(formatted.primary.c_str(), static_cast<UINT32>(formatted.primary.size()),
-                                  font_title_.Get(), to_rect(layout_.title_rect), brush_.Get());
+        draw_marquee_text(font_title_.Get(), formatted.primary, layout_.title_rect,
+                          to_d2d(active_theme_.text_primary, da));
     }
     if (font_artist_) {
-        brush_->SetColor(to_d2d(active_theme_.text_secondary, da));
-        render_target_->DrawTextW(formatted.secondary.c_str(), static_cast<UINT32>(formatted.secondary.size()),
-                                  font_artist_.Get(), to_rect(layout_.artist_rect), brush_.Get());
+        draw_marquee_text(font_artist_.Get(), formatted.secondary, layout_.artist_rect,
+                          to_d2d(active_theme_.text_secondary, da));
     }
 
     // Interactive Seekbar
@@ -1827,33 +2320,108 @@ void VisualizerWindow::draw_mini_tile(const MediaSnapshot& snap) {
     }
 }
 
+void VisualizerWindow::draw_taskbar_strip(const MediaSnapshot& snap) {
+    const D2D1_RECT_F art_rc = to_rect(layout_.album_art);
+    const D2D1_ROUNDED_RECT art_rr = D2D1::RoundedRect(art_rc, 6.0f, 6.0f);
+    brush_->SetColor(to_d2d(active_theme_.surface, 1.0f));
+    render_target_->FillRoundedRectangle(art_rr, brush_.Get());
+
+    if (cover_bitmap_) {
+        ComPtr<ID2D1RoundedRectangleGeometry> clip_geo;
+        if (SUCCEEDED(d2d_factory_->CreateRoundedRectangleGeometry(art_rr, &clip_geo))) {
+            ComPtr<ID2D1Layer> layer;
+            if (SUCCEEDED(render_target_->CreateLayer(&layer))) {
+                render_target_->PushLayer(D2D1::LayerParameters(art_rc, clip_geo.Get()), layer.Get());
+                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rc);
+                render_target_->PopLayer();
+            } else {
+                render_target_->DrawBitmap(cover_bitmap_.Get(), art_rc);
+            }
+        }
+    } else {
+        const float cx = 0.5f * (art_rc.left + art_rc.right);
+        const float cy = 0.5f * (art_rc.top + art_rc.bottom);
+        brush_->SetColor(to_d2d(active_theme_.primary, 0.95f));
+        render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 4.5f, 4.5f), brush_.Get());
+    }
+    brush_->SetColor(to_d2d(active_theme_.border, 1.0f));
+    render_target_->DrawRoundedRectangle(art_rr, brush_.Get(), 1.0f);
+
+    const auto formatted = pulse::core::format_track_display(
+        snap.title, snap.artist, snap.album, snap.app_id);
+    if (font_artist_) {
+        draw_marquee_text(font_artist_.Get(), formatted.primary, layout_.title_rect,
+                          to_d2d(active_theme_.text_primary, 1.0f));
+    }
+
+    const bool live = analyzer_.is_active();
+    const auto bands = live ? analyzer_.bands() : std::span<const float>(ambient_bands_);
+    if (!layout_.micro_spectrum.empty() && !bands.empty()) {
+        constexpr std::size_t kMicro = 7;
+        const float slot = layout_.micro_spectrum.w / static_cast<float>(kMicro);
+        for (std::size_t i = 0; i < kMicro; ++i) {
+            const float val = std::clamp(bands[(i * bands.size()) / kMicro], 0.08f, 1.0f);
+            const float bh = std::max(3.0f, val * layout_.micro_spectrum.h);
+            const float bx = layout_.micro_spectrum.x + static_cast<float>(i) * slot + 1.2f;
+            brush_->SetColor(to_d2d(active_theme_.primary, live ? 0.90f : 0.35f));
+            render_target_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(bx, layout_.micro_spectrum.bottom() - bh, bx + slot - 2.4f, layout_.micro_spectrum.bottom()), 1.4f, 1.4f),
+                brush_.Get());
+        }
+    }
+
+    for (const auto& box : layout_.hit_boxes) {
+        const bool hov = (hovered_id_ == box.id);
+        if (box.id == ControlId::PlayPause) {
+            brush_->SetColor(to_d2d(active_theme_.text_primary, hov ? 0.90f : 1.0f));
+            const float r = box.rect.w * 0.5f;
+            render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(box.rect.x + r, box.rect.y + r), r, r), brush_.Get());
+        } else if (hov) {
+            brush_->SetColor(to_d2d(active_theme_.control, 1.0f));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(to_rect(box.rect), 6.0f, 6.0f), brush_.Get());
+        }
+        draw_control_icon(box.id, box.rect, hov, snap.is_playing, 1.0f);
+    }
+}
+
 void VisualizerWindow::draw_settings_popover() {
     const float pa = std::clamp(popover_alpha_, 0.0f, 1.0f);
     const D2D1_RECT_F pop_rc = to_rect(layout_.settings_popover);
-    brush_->SetColor(to_d2d(active_theme_.surface, 0.98f * pa));
+    brush_->SetColor(to_d2d(active_theme_.surface, 0.97f * pa));
     render_target_->FillRoundedRectangle(D2D1::RoundedRect(pop_rc, 10.0f, 10.0f), brush_.Get());
     brush_->SetColor(to_d2d(active_theme_.border, pa));
     render_target_->DrawRoundedRectangle(D2D1::RoundedRect(pop_rc, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
-    if (font_caption_) {
-        const wchar_t* h1 = L"ЦВЕТОВАЯ ТЕМА";
-        brush_->SetColor(to_d2d(active_theme_.text_muted, pa));
-        render_target_->DrawTextW(h1, static_cast<UINT32>(wcslen(h1)), font_caption_.Get(),
-                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 7.0f, pop_rc.right - 14.0f, pop_rc.top + 23.0f),
-                                  brush_.Get());
-    }
-
     const auto themes = pulse::core::builtin_themes();
     for (const auto& box : layout_.hit_boxes) {
         if (!layout_.settings_popover.contains(box.rect.x + 1.0f, box.rect.y + 1.0f)) continue;
+
+        const D2D1_RECT_F rc = to_rect(box.rect);
+        const bool hov = (hovered_id_ == box.id);
+
+        if (box.id == ControlId::SettingsTabAppearance || box.id == ControlId::SettingsTabSystem) {
+            const bool active_tab =
+                (box.id == ControlId::SettingsTabAppearance && settings_tab_ == 0) ||
+                (box.id == ControlId::SettingsTabSystem && settings_tab_ == 1);
+            brush_->SetColor(to_d2d(active_tab ? active_theme_.control : (hov ? active_theme_.control : active_theme_.canvas),
+                                    (active_tab ? 1.0f : (hov ? 0.7f : 0.85f)) * pa));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
+            brush_->SetColor(to_d2d(active_tab ? active_theme_.primary : active_theme_.border, pa));
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get(), 1.0f);
+            if (font_caption_center_) {
+                const wchar_t* t_lbl = (box.id == ControlId::SettingsTabAppearance) ? L"Внешний вид" : L"Звук и ПК";
+                brush_->SetColor(to_d2d(active_tab ? active_theme_.text_primary : active_theme_.text_secondary, pa));
+                render_target_->DrawTextW(t_lbl, static_cast<UINT32>(wcslen(t_lbl)),
+                                          font_caption_center_.Get(), rc, brush_.Get());
+            }
+            continue;
+        }
 
         const int raw = static_cast<int>(box.id);
         if (raw >= static_cast<int>(ControlId::Theme0) && raw <= static_cast<int>(ControlId::Theme4)) {
             const std::size_t idx = static_cast<std::size_t>(raw - static_cast<int>(ControlId::Theme0));
             if (idx >= themes.size()) continue;
             const bool active = (idx == theme_index_);
-            const bool hov = (hovered_id_ == box.id);
-            const D2D1_RECT_F rc = to_rect(box.rect);
             brush_->SetColor(to_d2d(active ? active_theme_.control : (hov ? active_theme_.control : active_theme_.canvas), pa));
             render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
             brush_->SetColor(to_d2d(active ? active_theme_.primary : active_theme_.border, pa));
@@ -1870,29 +2438,43 @@ void VisualizerWindow::draw_settings_popover() {
                     font_caption_.Get(), D2D1::RectF(rc.left + 18.0f, rc.top, rc.right - 4.0f, rc.bottom),
                     brush_.Get());
             }
-        } else if (box.id == ControlId::PinTop || box.id == ControlId::ToggleDock ||
-                   box.id == ControlId::ToggleCloseToTray || box.id == ControlId::ToggleVoiceFilter) {
-            const D2D1_RECT_F rc = to_rect(box.rect);
-            if (hovered_id_ == box.id) {
+        } else if (box.id == ControlId::CycleWindowMode || box.id == ControlId::CycleBgOpacity) {
+            brush_->SetColor(to_d2d(hov ? active_theme_.control : active_theme_.canvas, 0.9f * pa));
+            render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
+            brush_->SetColor(to_d2d(active_theme_.border, pa));
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get(), 1.0f);
+            if (font_caption_) {
+                const std::wstring lbl = (box.id == ControlId::CycleWindowMode)
+                    ? std::wstring(layout_mode_label(layout_mode_))
+                    : (L"Прозрачность фона: " + std::to_wstring(opacity_percent_step(bg_opacity_)) + L"%");
+                brush_->SetColor(to_d2d(active_theme_.text_primary, pa));
+                render_target_->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()),
+                                          font_caption_.Get(),
+                                          D2D1::RectF(rc.left + 8.0f, rc.top, rc.right - 22.0f, rc.bottom),
+                                          brush_.Get());
+                brush_->SetColor(to_d2d(active_theme_.text_muted, pa));
+                const wchar_t* arrow = L"↻";
+                render_target_->DrawTextW(arrow, 1, font_caption_.Get(),
+                                          D2D1::RectF(rc.right - 20.0f, rc.top, rc.right - 6.0f, rc.bottom),
+                                          brush_.Get());
+            }
+        } else {
+            if (hov) {
                 brush_->SetColor(to_d2d(active_theme_.control, 0.8f * pa));
                 render_target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush_.Get());
             }
             const wchar_t* label = L"";
             bool on = false;
-            if (box.id == ControlId::PinTop) {
-                label = L"Поверх всех окон [P]";
-                on = always_on_top_;
-            } else if (box.id == ControlId::ToggleDock) {
-                label = L"Мини-плитка (квадрат) [C]";
-                on = (layout_mode_ == LayoutMode::MiniTile);
-            } else if (box.id == ControlId::ToggleCloseToTray) {
-                label = L"Сворачивать в трей при ×";
-                on = close_to_tray_;
-            } else {
-                label = L"Только музыка (без Discord)";
-                on = capture_.voice_filter_enabled();
+            switch (box.id) {
+                case ControlId::PinTop:              label = L"Поверх всех окон [P]"; on = always_on_top_; break;
+                case ControlId::ToggleVoiceFilter:   label = L"Только музыка (без Discord)"; on = capture_.voice_filter_enabled(); break;
+                case ControlId::TogglePlayerVolume:  label = L"Громкость только плеера"; on = capture_.player_volume_only(); break;
+                case ControlId::ToggleGlobalHotkeys: label = L"Глобальные клавиши (HUD)"; on = global_hotkeys_enabled_; break;
+                case ControlId::ToggleClickThrough:  label = L"Клик-сквозь [Ctrl+Alt+O]"; on = click_through_; break;
+                case ControlId::ToggleAutostart:     label = L"Запуск вместе с Windows"; on = autostart_cached_; break;
+                case ControlId::ToggleCloseToTray:   label = L"Сворачивать в трей при ×"; on = close_to_tray_; break;
+                default: continue;
             }
-
             if (font_caption_) {
                 brush_->SetColor(to_d2d(active_theme_.text_primary, pa));
                 render_target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)),
@@ -1911,11 +2493,15 @@ void VisualizerWindow::draw_settings_popover() {
         }
     }
 
-    if (font_caption_) {
-        const wchar_t* h2 = L"ОКНО И ЗВУК";
+    if (font_caption_ && settings_tab_ == 0) {
         brush_->SetColor(to_d2d(active_theme_.text_muted, pa));
+        const wchar_t* h1 = L"ЦВЕТОВАЯ ТЕМА";
+        render_target_->DrawTextW(h1, static_cast<UINT32>(wcslen(h1)), font_caption_.Get(),
+                                  D2D1::RectF(pop_rc.left + 12.0f, pop_rc.top + 34.0f, pop_rc.right - 12.0f, pop_rc.top + 50.0f),
+                                  brush_.Get());
+        const wchar_t* h2 = L"ОКНО И ВИД";
         render_target_->DrawTextW(h2, static_cast<UINT32>(wcslen(h2)), font_caption_.Get(),
-                                  D2D1::RectF(pop_rc.left + 14.0f, pop_rc.top + 76.0f, pop_rc.right - 14.0f, pop_rc.top + 93.0f),
+                                  D2D1::RectF(pop_rc.left + 12.0f, pop_rc.top + 104.0f, pop_rc.right - 12.0f, pop_rc.top + 120.0f),
                                   brush_.Get());
     }
 }
@@ -1976,7 +2562,7 @@ void VisualizerWindow::draw_control_icon(ControlId id, const UiRect& r, bool hov
         }
         case ControlId::ToggleDock: {
             brush_->SetColor(to_d2d(hovered ? active_theme_.text_primary : active_theme_.text_secondary, alpha));
-            if (layout_mode_ == LayoutMode::MiniTile) {
+            if (layout_mode_ != LayoutMode::StudioCard) {
                 // Expand corners icon
                 render_target_->DrawLine(D2D1::Point2F(cx - 5.0f, cy - 2.0f), D2D1::Point2F(cx - 5.0f, cy - 5.0f), brush_.Get(), 1.4f);
                 render_target_->DrawLine(D2D1::Point2F(cx - 5.0f, cy - 5.0f), D2D1::Point2F(cx - 2.0f, cy - 5.0f), brush_.Get(), 1.4f);
