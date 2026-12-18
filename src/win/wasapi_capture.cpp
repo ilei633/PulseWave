@@ -325,6 +325,59 @@ bool poll_audio_sessions(IAudioSessionManager2* mgr,
     return true;
 }
 
+bool sync_pid_session_volume(IAudioSessionManager2* mgr,
+                             std::uint32_t target_pid,
+                             std::optional<float> set_vol,
+                             std::optional<bool> set_mute,
+                             float& out_vol,
+                             bool& out_mute) {
+    if (!mgr || target_pid == 0) return false;
+    ComPtr<IAudioSessionEnumerator> enumerator;
+    if (FAILED(mgr->GetSessionEnumerator(&enumerator)) || !enumerator) return false;
+
+    int count = 0;
+    if (FAILED(enumerator->GetCount(&count)) || count <= 0) return false;
+
+    bool found = false;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(enumerator->GetSession(i, &ctrl)) || !ctrl) continue;
+
+        ComPtr<IAudioSessionControl2> ctrl2;
+        DWORD pid = 0;
+        if (FAILED(ctrl.As(&ctrl2)) || !ctrl2 || FAILED(ctrl2->GetProcessId(&pid)) ||
+            pid != target_pid) {
+            continue;
+        }
+
+        ComPtr<ISimpleAudioVolume> simple_vol;
+        if (FAILED(ctrl.As(&simple_vol)) || !simple_vol) continue;
+
+        if (set_vol.has_value()) {
+            simple_vol->SetMasterVolume(std::clamp(*set_vol, 0.0f, 1.0f), nullptr);
+            if (*set_vol > 0.005f) {
+                simple_vol->SetMute(FALSE, nullptr);
+            }
+        }
+        if (set_mute.has_value()) {
+            simple_vol->SetMute(*set_mute ? TRUE : FALSE, nullptr);
+        }
+
+        if (!found) {
+            float scalar = 1.0f;
+            BOOL muted = FALSE;
+            if (SUCCEEDED(simple_vol->GetMasterVolume(&scalar))) {
+                out_vol = std::clamp(scalar, 0.0f, 1.0f);
+            }
+            if (SUCCEEDED(simple_vol->GetMute(&muted))) {
+                out_mute = (muted == TRUE);
+            }
+            found = true;
+        }
+    }
+    return found;
+}
+
 class ProcessLoopbackCompletion final : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
 public:
     ProcessLoopbackCompletion() : done_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
@@ -546,6 +599,12 @@ void WasapiCapture::set_voice_filter_enabled(bool enabled) {
     if (!enabled) {
         voice_suppressed_.store(false, std::memory_order_release);
     }
+}
+
+void WasapiCapture::set_player_volume_only(bool enabled) {
+    player_volume_only_.store(enabled, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(meta_mutex_);
+    volume_mode_dirty_ = true;
 }
 
 void WasapiCapture::set_device_name(std::wstring name) {
@@ -774,13 +833,17 @@ void WasapiCapture::capture_thread_main() {
         bool allow_audio = !filter_on_open || init_decision.allow_audio;
         std::uint64_t comms_pid_switch_since_ms = 0;
         std::uint32_t candidate_comms_pid = 0;
+        std::uint32_t active_music_vol_pid = init_decision.preferred_music_pid;
 
         while (!stop_requested_.load(std::memory_order_acquire) &&
                !device_dirty_.load(std::memory_order_acquire)) {
-            // Apply queued volume/mute mutations and periodically sync external changes
-            if (endpoint_vol) {
+            const std::uint64_t now_ms = GetTickCount64();
+
+            // Apply queued volume/mute mutations (either active music player PID or master endpoint)
+            {
                 std::optional<float> vol_cmd;
                 bool mute_cmd = false;
+                bool mode_dirty = false;
                 std::uint64_t local_ms = 0;
                 {
                     std::lock_guard<std::mutex> lock(meta_mutex_);
@@ -788,34 +851,64 @@ void WasapiCapture::capture_thread_main() {
                     pending_volume_.reset();
                     mute_cmd = pending_mute_toggle_;
                     pending_mute_toggle_ = false;
+                    mode_dirty = volume_mode_dirty_;
+                    volume_mode_dirty_ = false;
                     local_ms = last_local_vol_change_ms_;
                 }
-                if (vol_cmd.has_value()) {
-                    endpoint_vol->SetMasterVolumeLevelScalar(*vol_cmd, nullptr);
-                    if (*vol_cmd > 0.005f && muted_.load(std::memory_order_acquire)) {
-                        endpoint_vol->SetMute(FALSE, nullptr);
-                        muted_.store(false, std::memory_order_release);
-                    }
-                }
-                if (mute_cmd) {
-                    endpoint_vol->SetMute(muted_.load(std::memory_order_acquire) ? TRUE : FALSE, nullptr);
-                }
+                const bool per_player = player_volume_only_.load(std::memory_order_acquire);
+                const bool should_poll = mode_dirty ||
+                    (now_ms - last_vol_poll_ms >= 220 && now_ms - local_ms >= 350);
 
-                const std::uint64_t now_ms = GetTickCount64();
-                if (now_ms - last_vol_poll_ms >= 220 && now_ms - local_ms >= 350) {
-                    last_vol_poll_ms = now_ms;
-                    float scalar = 0.0f;
-                    BOOL is_mute = FALSE;
-                    if (SUCCEEDED(endpoint_vol->GetMasterVolumeLevelScalar(&scalar))) {
-                        master_volume_.store(std::clamp(scalar, 0.0f, 1.0f), std::memory_order_release);
+                if (per_player) {
+                    const std::optional<bool> target_mute = mute_cmd
+                        ? std::optional<bool>(muted_.load(std::memory_order_acquire))
+                        : std::nullopt;
+                    if (active_music_vol_pid != 0 && session_mgr &&
+                        (vol_cmd.has_value() || mute_cmd || should_poll)) {
+                        float pvol = master_volume_.load(std::memory_order_acquire);
+                        bool pmute = muted_.load(std::memory_order_acquire);
+                        if (sync_pid_session_volume(session_mgr.Get(), active_music_vol_pid,
+                                                    vol_cmd, target_mute, pvol, pmute)) {
+                            controlling_player_vol_.store(true, std::memory_order_release);
+                            if (should_poll) {
+                                last_vol_poll_ms = now_ms;
+                                master_volume_.store(pvol, std::memory_order_release);
+                                muted_.store(pmute, std::memory_order_release);
+                            } else if (vol_cmd.has_value() && *vol_cmd > 0.005f) {
+                                muted_.store(false, std::memory_order_release);
+                            }
+                        } else {
+                            controlling_player_vol_.store(false, std::memory_order_release);
+                        }
+                    } else if (active_music_vol_pid == 0) {
+                        controlling_player_vol_.store(false, std::memory_order_release);
                     }
-                    if (SUCCEEDED(endpoint_vol->GetMute(&is_mute))) {
-                        muted_.store(is_mute == TRUE, std::memory_order_release);
+                } else if (endpoint_vol) {
+                    controlling_player_vol_.store(false, std::memory_order_release);
+                    if (vol_cmd.has_value()) {
+                        endpoint_vol->SetMasterVolumeLevelScalar(*vol_cmd, nullptr);
+                        if (*vol_cmd > 0.005f && muted_.load(std::memory_order_acquire)) {
+                            endpoint_vol->SetMute(FALSE, nullptr);
+                            muted_.store(false, std::memory_order_release);
+                        }
+                    }
+                    if (mute_cmd) {
+                        endpoint_vol->SetMute(muted_.load(std::memory_order_acquire) ? TRUE : FALSE, nullptr);
+                    }
+                    if (should_poll) {
+                        last_vol_poll_ms = now_ms;
+                        float scalar = 0.0f;
+                        BOOL is_mute = FALSE;
+                        if (SUCCEEDED(endpoint_vol->GetMasterVolumeLevelScalar(&scalar))) {
+                            master_volume_.store(std::clamp(scalar, 0.0f, 1.0f), std::memory_order_release);
+                        }
+                        if (SUCCEEDED(endpoint_vol->GetMute(&is_mute))) {
+                            muted_.store(is_mute == TRUE, std::memory_order_release);
+                        }
                     }
                 }
             }
 
-            const std::uint64_t now_ms = GetTickCount64();
             const bool filter_enabled = voice_filter_enabled_.load(std::memory_order_acquire);
             if (isolated_now && !filter_enabled) {
                 break;
@@ -835,6 +928,17 @@ void WasapiCapture::capture_thread_main() {
                 const auto dec = pulse::core::evaluate_audio_filter(
                     filter_enabled ? pulse::core::AudioFilterMode::MusicOnly : pulse::core::AudioFilterMode::AllSystem,
                     has_sessions, sessions_scratch, hint, isolated_now, loopback_has_signal);
+
+                if (dec.preferred_music_pid != 0) {
+                    active_music_vol_pid = dec.preferred_music_pid;
+                } else if (active_music_vol_pid != 0) {
+                    const bool still_present = std::any_of(
+                        sessions_scratch.begin(), sessions_scratch.end(),
+                        [active_music_vol_pid](const auto& s) { return s.pid == active_music_vol_pid; });
+                    if (!still_present) {
+                        active_music_vol_pid = 0;
+                    }
+                }
 
                 voice_suppressed_.store(filter_enabled && dec.suppressed_voice, std::memory_order_release);
 
