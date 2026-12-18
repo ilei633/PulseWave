@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/app_config.hpp"
 #include "core/audio_analyzer.hpp"
 #include "core/themes.hpp"
 #include "core/ui_layout.hpp"
@@ -29,6 +30,8 @@ enum class VisualizerMode {
     Waveform = 1,
     RadialOrb = 2,
     MirrorSpectrum = 3,
+    Sparks = 4,
+    Aura = 5,
 };
 
 class VisualizerWindow {
@@ -58,6 +61,14 @@ private:
     void update_tile_anchor_from_screen();
     void apply_window_opacity();
     void set_always_on_top(bool enabled);
+    void set_click_through(bool enabled);
+    void update_global_hotkeys();
+    void load_settings();
+    void save_settings() const;
+    bool is_autostart_enabled() const;
+    void set_autostart_enabled(bool enabled);
+    void cycle_window_mode();
+    void cycle_bg_opacity();
     void toggle_visibility();
     void cycle_mode();
     void cycle_theme();
@@ -76,10 +87,16 @@ private:
     void draw_waveform(const D2D1_RECT_F& area);
     void draw_radial_orb(const D2D1_RECT_F& area);
     void draw_mirror_spectrum(const D2D1_RECT_F& area);
+    void draw_sparks(const D2D1_RECT_F& area);
+    void draw_aura(const D2D1_RECT_F& area);
     void draw_footer_controls();
     void draw_mini_tile(const MediaSnapshot& snap);
+    void draw_taskbar_strip(const MediaSnapshot& snap);
     void draw_settings_popover();
     void draw_device_popover();
+    void draw_marquee_text(IDWriteTextFormat* fmt, const std::wstring& text,
+                           const pulse::core::UiRect& rect, const D2D1_COLOR_F& color,
+                           bool center_short = false);
     void draw_control_icon(pulse::core::ControlId id, const pulse::core::UiRect& r,
                            bool hovered, bool is_playing, float alpha = 1.0f);
 
@@ -125,7 +142,15 @@ private:
     bool close_to_tray_ = false;
     bool hidden_to_tray_ = false;
     bool settings_open_ = false;
+    int settings_tab_ = 0;
     bool device_menu_open_ = false;
+    bool global_hotkeys_enabled_ = true;
+    bool click_through_ = false;
+    bool autostart_cached_ = false;
+    float bg_opacity_ = 0.98f;
+    bool saved_has_pos_ = false;
+    int saved_win_x_ = 0;
+    int saved_win_y_ = 0;
 
     float studio_width_dip_ = 460.0f;
     float studio_height_dip_ = 258.0f;
@@ -157,8 +182,23 @@ private:
     std::int64_t optimistic_seek_sec_ = -1;
     std::uint64_t optimistic_seek_ms_ = 0;
 
+    struct SparkParticle {
+        float x = 0.5f;
+        float y = 0.95f;
+        float vx = 0.0f;
+        float vy = -0.3f;
+        float life = 0.0f;
+        float max_life = 1.0f;
+        float radius = 2.0f;
+        float color_t = 0.0f;
+    };
+
     std::vector<float> audio_drain_buf_;
     std::vector<float> ambient_bands_;
+    std::vector<SparkParticle> sparks_;
+    std::uint32_t spark_rng_ = 0x51A9F3u;
+    std::wstring last_marquee_track_;
+    float marquee_time_ = 0.0f;
     double last_qpc_ = 0.0;
     double qpc_freq_ = 1.0;
     float last_dt_ = 0.016f;

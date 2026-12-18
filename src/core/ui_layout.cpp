@@ -35,10 +35,28 @@ StudioLayout compute_studio_layout(float window_w,
                                    bool device_menu_open,
                                    std::size_t device_count,
                                    float expand_t,
-                                   bool anchor_right) noexcept {
+                                   bool anchor_right,
+                                   int settings_tab) noexcept {
     StudioLayout out;
     out.mode = mode;
     out.anchor_right = anchor_right;
+
+    if (mode == LayoutMode::TaskbarStrip) {
+        const float w = kStripWidth;
+        const float h = kStripHeight;
+        out.width = w;
+        out.height = h;
+        out.drawer_alpha = 1.0f;
+        out.album_art = {8.0f, 8.0f, 28.0f, 28.0f};
+        out.title_rect = {44.0f, 12.0f, 130.0f, 20.0f};
+        out.micro_spectrum = {180.0f, 13.0f, 34.0f, 18.0f};
+        out.hit_boxes.push_back({ControlId::PrevTrack, {220.0f, 10.0f, 24.0f, 24.0f}});
+        out.hit_boxes.push_back({ControlId::PlayPause, {246.0f, 9.0f, 26.0f, 26.0f}});
+        out.hit_boxes.push_back({ControlId::NextTrack, {274.0f, 10.0f, 24.0f, 24.0f}});
+        out.hit_boxes.push_back({ControlId::ToggleDock, {302.0f, 10.0f, 24.0f, 24.0f}});
+        out.hit_boxes.push_back({ControlId::Close, {328.0f, 10.0f, 24.0f, 24.0f}});
+        return out;
+    }
 
     if (mode == LayoutMode::MiniTile) {
         const float t = std::clamp(expand_t, 0.0f, 1.0f);
@@ -116,34 +134,48 @@ StudioLayout compute_studio_layout(float window_w,
     constexpr float kPad = 14.0f;
 
     if (settings_open) {
-        constexpr float kPopW = 252.0f;
-        constexpr float kPopH = 212.0f;
+        constexpr float kPopW = 256.0f;
+        constexpr float kPopH = 214.0f;
         const float px = std::max(kPad, w - kPad - kPopW);
         const float py = 36.0f;
         out.settings_popover = {px, py, kPopW, kPopH};
 
         const float inner_x = px + 12.0f;
         const float inner_w = kPopW - 24.0f;
-        const float chip_w = (inner_w - 12.0f) / 3.0f;
-        const float chip_h = 20.0f;
-        const std::array<ControlId, 5> theme_ids{
-            ControlId::Theme0, ControlId::Theme1, ControlId::Theme2,
-            ControlId::Theme3, ControlId::Theme4,
-        };
-        for (std::size_t i = 0; i < theme_ids.size(); ++i) {
-            const float row = static_cast<float>(i / 3);
-            const float col = static_cast<float>(i % 3);
-            out.hit_boxes.push_back({
-                theme_ids[i],
-                {inner_x + col * (chip_w + 6.0f), py + 26.0f + row * (chip_h + 5.0f), chip_w, chip_h},
-            });
-        }
+        const float tab_w = (inner_w - 6.0f) * 0.5f;
+        out.hit_boxes.push_back({ControlId::SettingsTabAppearance, {inner_x, py + 8.0f, tab_w, 22.0f}});
+        out.hit_boxes.push_back({ControlId::SettingsTabSystem, {inner_x + tab_w + 6.0f, py + 8.0f, tab_w, 22.0f}});
 
-        const float toggle_y0 = py + 98.0f;
-        out.hit_boxes.push_back({ControlId::PinTop, {inner_x, toggle_y0, inner_w, 23.0f}});
-        out.hit_boxes.push_back({ControlId::ToggleDock, {inner_x, toggle_y0 + 26.0f, inner_w, 23.0f}});
-        out.hit_boxes.push_back({ControlId::ToggleCloseToTray, {inner_x, toggle_y0 + 52.0f, inner_w, 23.0f}});
-        out.hit_boxes.push_back({ControlId::ToggleVoiceFilter, {inner_x, toggle_y0 + 78.0f, inner_w, 23.0f}});
+        if (settings_tab == 0) {
+            const float chip_w = (inner_w - 12.0f) / 3.0f;
+            const float chip_h = 21.0f;
+            const std::array<ControlId, 5> theme_ids{
+                ControlId::Theme0, ControlId::Theme1, ControlId::Theme2,
+                ControlId::Theme3, ControlId::Theme4,
+            };
+            for (std::size_t i = 0; i < theme_ids.size(); ++i) {
+                const float row = static_cast<float>(i / 3);
+                const float col = static_cast<float>(i % 3);
+                out.hit_boxes.push_back({
+                    theme_ids[i],
+                    {inner_x + col * (chip_w + 6.0f), py + 52.0f + row * (chip_h + 5.0f), chip_w, chip_h},
+                });
+            }
+
+            const float row_y0 = py + 122.0f;
+            out.hit_boxes.push_back({ControlId::CycleWindowMode, {inner_x, row_y0, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::CycleBgOpacity, {inner_x, row_y0 + 26.0f, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::PinTop, {inner_x, row_y0 + 52.0f, inner_w, 24.0f}});
+        } else {
+            const float row_y0 = py + 38.0f;
+            constexpr float kStep = 27.0f;
+            out.hit_boxes.push_back({ControlId::ToggleVoiceFilter, {inner_x, row_y0, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::TogglePlayerVolume, {inner_x, row_y0 + kStep, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::ToggleGlobalHotkeys, {inner_x, row_y0 + kStep * 2.0f, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::ToggleClickThrough, {inner_x, row_y0 + kStep * 3.0f, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::ToggleAutostart, {inner_x, row_y0 + kStep * 4.0f, inner_w, 24.0f}});
+            out.hit_boxes.push_back({ControlId::ToggleCloseToTray, {inner_x, row_y0 + kStep * 5.0f, inner_w, 24.0f}});
+        }
     } else if (device_menu_open && device_count > 0) {
         const std::size_t rows = std::min<std::size_t>(device_count, 6);
         const float pop_w = std::min(260.0f, w - kPad * 2.0f);
@@ -205,30 +237,34 @@ StudioLayout compute_studio_layout(float window_w,
     out.hit_boxes.push_back({ControlId::SeekBar, out.seek_bar});
 
     const float foot_y = h - 38.0f;
-    constexpr float kTabW = 54.0f;
+    out.volume_pct_rect = {w - kPad - 32.0f, foot_y, 32.0f, 26.0f};
+    const float vol_bar_w = std::min(72.0f, std::max(40.0f, w * 0.13f));
+    out.volume_bar = {out.volume_pct_rect.x - 6.0f - vol_bar_w, foot_y + 6.0f, vol_bar_w, 14.0f};
+    out.hit_boxes.push_back({ControlId::VolumeBar, out.volume_bar});
+    const float mute_x = out.volume_bar.x - 4.0f - 24.0f;
+    out.hit_boxes.push_back({ControlId::MuteToggle, {mute_x, foot_y + 1.0f, 24.0f, 24.0f}});
+
     constexpr float kTabGap = 2.0f;
     constexpr float kSegPad = 2.0f;
-    const float seg_w = kSegPad * 2.0f + kTabW * 4.0f + kTabGap * 3.0f;
+    const float max_seg_w = std::max(140.0f, mute_x - 8.0f - kPad);
+    const float tab_w = std::min(46.0f, std::max(22.0f, (max_seg_w - kSegPad * 2.0f - kTabGap * 5.0f) / 6.0f));
+    const float seg_w = kSegPad * 2.0f + tab_w * 6.0f + kTabGap * 5.0f;
     out.mode_group_rect = {kPad, foot_y, seg_w, 26.0f};
 
-    const std::array<ControlId, 4> mode_ids{
+    const std::array<ControlId, 6> mode_ids{
         ControlId::ModeSpectrum,
         ControlId::ModeWave,
         ControlId::ModeOrb,
         ControlId::ModeMirror,
+        ControlId::ModeSparks,
+        ControlId::ModeAura,
     };
     for (std::size_t i = 0; i < mode_ids.size(); ++i) {
         out.hit_boxes.push_back({
             mode_ids[i],
-            {kPad + kSegPad + static_cast<float>(i) * (kTabW + kTabGap), foot_y + kSegPad, kTabW, 22.0f},
+            {kPad + kSegPad + static_cast<float>(i) * (tab_w + kTabGap), foot_y + kSegPad, tab_w, 22.0f},
         });
     }
-
-    out.volume_pct_rect = {w - kPad - 32.0f, foot_y, 32.0f, 26.0f};
-    const float vol_bar_w = std::min(76.0f, std::max(44.0f, w * 0.14f));
-    out.volume_bar = {out.volume_pct_rect.x - 6.0f - vol_bar_w, foot_y + 6.0f, vol_bar_w, 14.0f};
-    out.hit_boxes.push_back({ControlId::VolumeBar, out.volume_bar});
-    out.hit_boxes.push_back({ControlId::MuteToggle, {out.volume_bar.x - 4.0f - 24.0f, foot_y + 1.0f, 24.0f, 24.0f}});
 
     const float canvas_top = 112.0f;
     const float canvas_bottom = foot_y - 10.0f;

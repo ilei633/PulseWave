@@ -57,8 +57,15 @@ public:
 
     void update_media_hint(pulse::core::MediaFilterHint hint);
     void set_voice_filter_enabled(bool enabled);
+    void set_player_volume_only(bool enabled);
     bool voice_filter_enabled() const noexcept {
         return voice_filter_enabled_.load(std::memory_order_acquire);
+    }
+    bool player_volume_only() const noexcept {
+        return player_volume_only_.load(std::memory_order_acquire);
+    }
+    bool is_controlling_player_volume() const noexcept {
+        return controlling_player_vol_.load(std::memory_order_acquire);
     }
     bool is_voice_suppressed() const noexcept {
         return voice_suppressed_.load(std::memory_order_acquire);
@@ -85,6 +92,8 @@ private:
     std::atomic<float> master_volume_{0.75f};
     std::atomic<bool> muted_{false};
     std::atomic<bool> voice_filter_enabled_{true};
+    std::atomic<bool> player_volume_only_{true};
+    std::atomic<bool> controlling_player_vol_{false};
     std::atomic<bool> voice_suppressed_{false};
     std::atomic<bool> process_isolated_{false};
 
@@ -98,6 +107,7 @@ private:
     std::vector<AudioDeviceInfo> devices_;
     std::optional<float> pending_volume_;
     bool pending_mute_toggle_ = false;
+    bool volume_mode_dirty_ = false;
     std::uint64_t last_local_vol_change_ms_ = 0;
 
     mutable std::mutex hint_mutex_;

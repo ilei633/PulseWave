@@ -10,6 +10,7 @@ option(PULSE_STATIC_RUNTIME "Link MSVC runtime statically (/MT) for standalone b
 enable_testing()
 
 add_library(pulse_core STATIC
+    src/core/app_config.cpp
     src/core/audio_analyzer.cpp
     src/core/audio_filter.cpp
     src/core/fft.cpp
@@ -30,6 +31,7 @@ endif()
 
 add_executable(pulse_tests
     tests/test_main.cpp
+    tests/test_app_config.cpp
     tests/test_audio_filter.cpp
     tests/test_dsp.cpp
     tests/test_media_theme.cpp
